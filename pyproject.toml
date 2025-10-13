@@ -1,0 +1,15 @@
+[project]
+name = "dungardos"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "anthropic>=0.69.0",
+    "asyncpg>=0.30.0",
+    "discord>=2.3.2",
+    "numpy>=2.3.3",
+    "openai>=2.3.0",
+    "scikit-learn>=1.7.2",
+    "tiktoken>=0.12.0",
+]

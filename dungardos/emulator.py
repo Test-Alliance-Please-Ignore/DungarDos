@@ -1,0 +1,279 @@
+"""
+Discord message cog for emulating users
+"""
+
+import asyncio
+import json
+import logging
+from datetime import datetime, timezone
+
+import asyncpg
+import discord
+from discord.ext import commands, tasks
+from discord.ext.commands.bot import Bot
+
+from dungardos.config import ALLOWED_CHANNELS, QUIET_MODE
+from dungardos.database import DatabasePool
+from dungardos.llm import PersonalityLLM
+
+logger = logging.getLogger(__name__)
+
+
+class UserEmulator(commands.Cog):
+    """Cog for indexing Discord messages to PostgreSQL"""
+
+    def __init__(self, bot: commands.Bot, db_pool: DatabasePool):
+        self.bot = bot
+        self.db_pool = db_pool
+        self.llm: PersonalityLLM = PersonalityLLM("anthropic")
+
+    @commands.command(name="psychoanalyze")
+    @commands.cooldown(1, 180, commands.BucketType.user)  # 1 use per 3 minutes per user
+    async def psychoanalyze(
+        self, ctx: commands.Context[Bot], user: discord.Member, message_count: int = 100
+    ):
+        if QUIET_MODE:
+            return
+
+        if ctx.author.name != "ozzeh":
+            await ctx.message.reply("No u")
+            return
+
+        if not user:
+            await ctx.message.reply("What user?")
+            return
+
+        messages = await self.db_pool.get_messages_by_username(
+            user.name, limit=message_count, include_deleted=False
+        )
+        stats = await self.db_pool.analyze_user_message_statistics(user_id=user.id)
+
+        analysis = await self.llm.analyze_personality(
+            username=user.name, messages=messages, stats=stats
+        )
+
+        embed = discord.Embed(
+            title=f"🧠 Personality Analysis: {user.name}",
+            color=user.color if hasattr(user, "color") else discord.Color.green(),
+        )
+
+        # Calculate time span
+        time_span = "Unknown"
+        if stats["first_message_time"] and stats["last_message_time"]:
+            delta = stats["last_message_time"] - stats["first_message_time"]
+            days = delta.days
+            if days > 365:
+                time_span = f"{days // 365} years"
+            elif days > 30:
+                time_span = f"{days // 30} months"
+            else:
+                time_span = f"{days} days"
+
+        embed.add_field(
+            name="📊 Message Statistics",
+            value=f"**Total Messages:** {stats['message_count']:,}\n"
+            f"**Avg Length:** {stats['avg_message_length']:.0f} chars\n"
+            f"**Total Characters:** {stats['total_characters']:,}\n"
+            f"**Active Period:** {time_span}\n"
+            f"**With Attachments:** {stats['messages_with_attachments']} ({stats['messages_with_attachments']/stats['message_count']*100:.1f}%)\n"
+            f"**With Reactions:** {stats['messages_with_reactions']} ({stats['messages_with_reactions']/stats['message_count']*100:.1f}%)",
+            inline=False,
+        )
+
+        for field_name, field_value in analysis.items():
+            if field_value:  # Only add non-empty fields
+                embed.add_field(name=field_name, value=field_value, inline=False)
+
+        embed.set_thumbnail(url=user.display_avatar.url)
+        embed.set_footer(text=f"Analysis based on {len(messages)} messages")
+
+        await ctx.send(embed=embed)
+
+    @psychoanalyze.error
+    async def psychoanalyze_error(self, ctx: commands.Context[Bot], error):
+        """Handle errors for psychoanalyze command"""
+        if isinstance(error, commands.CommandOnCooldown):
+            minutes = int(error.retry_after // 60)
+            seconds = int(error.retry_after % 60)
+
+            if minutes > 0:
+                time_str = f"{minutes}m {seconds}s"
+            else:
+                time_str = f"{seconds}s"
+
+            embed = discord.Embed(
+                title="⏱️ Cooldown Active",
+                description=f"You can use `!psychoanalyze` again in **{time_str}**",
+                color=discord.Color.orange(),
+            )
+            await ctx.send(embed=embed, delete_after=10)
+
+    @commands.command(name="ask")
+    @commands.cooldown(1, 120, commands.BucketType.user)  # 1 use per 2 minutes per user
+    async def ask_as_user(
+        self,
+        ctx: commands.Context[Bot],
+        user: discord.Member,
+        *,
+        question: str,
+    ):
+        """
+        Generate a response in the style of the specified user
+        Usage: !ask @user What's your favorite programming language?
+        """
+        if QUIET_MODE:
+            return
+
+        await ctx.defer()
+
+        try:
+            messages = await self.db_pool.get_messages_by_user_id(user.id, limit=200)
+
+            if len(messages) < 20:
+                embed = discord.Embed(
+                    description=f"⚠️ {user.mention} needs at least 20 messages for accurate personality modeling.\nCurrent count: {len(messages)}",
+                    color=discord.Color.orange(),
+                )
+                await ctx.send(embed=embed)
+
+                return
+
+            response = await self.llm.generate_response(
+                username=user.name, messages=messages, prompt=question
+            )
+
+            embed = discord.Embed(
+                color=user.color if hasattr(user, "color") else discord.Color.blue()
+            )
+
+            embed.add_field(name="💭 Question", value=question, inline=False)
+
+            embed.add_field(
+                name=f"💬 {user.name} would say:", value=response, inline=False
+            )
+
+            embed.set_author(name=f"{user.name}", icon_url=user.display_avatar.url)
+
+            await ctx.send(embed=embed)
+
+        except Exception as e:
+            logger.error(f"Error in ask_as_user: {e}", exc_info=True)
+            embed = discord.Embed(
+                description=f"❌ Error: {str(e)}", color=discord.Color.red()
+            )
+            await ctx.send(embed=embed)
+
+    @ask_as_user.error
+    async def ask_as_user_error(self, ctx: commands.Context[Bot], error):
+        """Handle errors for ask command"""
+        if isinstance(error, commands.CommandOnCooldown):
+            minutes = int(error.retry_after // 60)
+            seconds = int(error.retry_after % 60)
+
+            if minutes > 0:
+                time_str = f"{minutes}m {seconds}s"
+            else:
+                time_str = f"{seconds}s"
+
+            embed = discord.Embed(
+                title="⏱️ Cooldown Active",
+                description=f"You can use `!ask` again in **{time_str}**",
+                color=discord.Color.orange(),
+            )
+            await ctx.send(embed=embed, delete_after=10)
+
+    @commands.command(name="simulate")
+    @commands.cooldown(1, 60, commands.BucketType.user)  # 1 use per 1 minute per user
+    async def simulate_user(
+        self,
+        ctx: commands.Context[Bot],
+        user: discord.Member,
+    ):
+        """
+        Generate a random phrase the user might say based on their message history
+        Usage: !simulate @user
+        """
+        if QUIET_MODE:
+            return
+
+        await ctx.defer()
+
+        try:
+            # Get a larger sample and randomly select from it
+            import random
+
+            all_messages = await self.db_pool.get_messages_by_user_id(
+                user.id, limit=500
+            )
+
+            if len(all_messages) < 20:
+                embed = discord.Embed(
+                    description=f"⚠️ {user.mention} needs at least 20 messages for accurate personality modeling.\nCurrent count: {len(all_messages)}",
+                    color=discord.Color.orange(),
+                )
+                await ctx.send(embed=embed)
+                return
+
+            # Randomly sample messages for variety - use random sample size for more variation
+            sample_size = random.randint(50, 150)
+            messages = random.sample(all_messages, min(sample_size, len(all_messages)))
+
+            # Generate a spontaneous message
+            prompt = """Generate a NEW, ORIGINAL message that this user might say, matching their style and personality.
+
+IMPORTANT:
+- DO NOT copy or repeat any of their actual messages
+- Create something NEW that sounds like them but isn't something they've already said
+- Match their tone, vocabulary, and typical topics
+- Keep it short and natural (1-3 sentences)
+- Make it feel spontaneous, like a random Discord message
+
+Generate only the message itself, no quotes, no meta-commentary, no explanations."""
+
+            response = await self.llm.generate_response(
+                username=user.display_name,
+                messages=messages,
+                prompt=prompt,
+                temperature=0.9,
+            )
+
+            # Send as a simulated message
+            embed = discord.Embed(
+                description=response,
+                color=user.color if hasattr(user, "color") else discord.Color.blue(),
+            )
+
+            embed.set_author(
+                name=f"{user.display_name} (simulated)",
+                icon_url=user.display_avatar.url,
+            )
+
+            embed.set_footer(text="🤖 AI-generated simulation")
+
+            await ctx.send(embed=embed)
+
+        except Exception as e:
+            logger.error(f"Error in simulate_user: {e}", exc_info=True)
+            embed = discord.Embed(
+                description=f"❌ Error: {str(e)}", color=discord.Color.red()
+            )
+            await ctx.send(embed=embed)
+
+    @simulate_user.error
+    async def simulate_user_error(self, ctx: commands.Context[Bot], error):
+        """Handle errors for simulate command"""
+        if isinstance(error, commands.CommandOnCooldown):
+            minutes = int(error.retry_after // 60)
+            seconds = int(error.retry_after % 60)
+
+            if minutes > 0:
+                time_str = f"{minutes}m {seconds}s"
+            else:
+                time_str = f"{seconds}s"
+
+            embed = discord.Embed(
+                title="⏱️ Cooldown Active",
+                description=f"You can use `!simulate` again in **{time_str}**",
+                color=discord.Color.orange(),
+            )
+            await ctx.send(embed=embed, delete_after=10)

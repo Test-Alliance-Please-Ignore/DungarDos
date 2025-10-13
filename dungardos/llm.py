@@ -1,0 +1,339 @@
+import asyncio
+import logging
+import os
+import re
+from datetime import datetime
+
+import numpy as np
+import tiktoken
+from anthropic import AsyncAnthropic
+from openai import AsyncOpenAI
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
+from dungardos.config import ANTHROPIC_API_KEY
+
+logger = logging.getLogger(__name__)
+
+
+class PersonalityLLM:
+    def __init__(self, provider: str | None = None):
+        """
+        Initialize the LLM handler
+
+        Args:
+            provider: 'openai' or 'anthropic' (defaults to env var LLM_PROVIDER)
+        """
+        self.provider = provider or os.getenv("LLM_PROVIDER", "openai")
+
+        if self.provider == "openai":
+            self.client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+            self.model_name = os.getenv("OPENAI_MODEL", "gpt-4-turbo-preview")
+            self.tokenizer = tiktoken.encoding_for_model(self.model_name)
+        elif self.provider == "anthropic":
+            self.client = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
+            self.model_name = os.getenv("ANTHROPIC_MODEL", "claude-3-5-haiku-20241022")
+            # Anthropic doesn't provide a tokenizer, so we'll use cl100k_base as approximation
+            self.tokenizer = tiktoken.get_encoding("cl100k_base")
+        else:
+            raise ValueError(f"Unknown provider: {self.provider}")
+
+        logger.info(f"Initialized {self.provider} LLM with model {self.model_name}")
+
+    def _build_personality_prompt(
+        self, username: str, messages: list[dict[str, any]]
+    ) -> str:
+        """
+        Build a system prompt that captures the user's personality
+
+        Args:
+            username: The user's name
+            messages: List of the user's messages
+
+        Returns:
+            System prompt string
+        """
+        # Sample messages for personality extraction
+        sample_size = min(100, len(messages))
+        sample_messages = messages[:sample_size]
+
+        # Extract patterns
+        message_texts = [m["content"] for m in sample_messages]
+
+        # Analyze message characteristics
+        avg_length = np.mean([len(m) for m in message_texts])
+
+        # Check for common patterns
+        uses_emojis = any(
+            "😀" <= char <= "🙏" or char in "😂🤣😊😍🥺👀💀🔥"
+            for m in message_texts
+            for char in m
+        )
+        uses_caps = sum(
+            1
+            for m in message_texts
+            if any(word.isupper() and len(word) > 1 for word in m.split())
+        ) / len(message_texts)
+        uses_punctuation = sum(
+            1 for m in message_texts if m.strip().endswith(("!", "?", "..."))
+        ) / len(message_texts)
+
+        # Create message samples
+        message_samples = "\n".join(
+            [f"- {m['content'][:200]}" for m in sample_messages[:20]]
+        )
+
+        prompt = f"""You are roleplaying as {username}, a Discord user. Based on their actual message history, you should mimic their personality, writing style, and typical responses.
+
+## Personality Profile for {username}
+
+### Writing Style Analysis:
+- Average message length: {avg_length:.0f} characters
+- Emoji usage: {'Frequent' if uses_emojis else 'Rare'}
+- Capitalization: {'Often uses CAPS for emphasis' if uses_caps > 0.2 else 'Normal capitalization'}
+- Punctuation style: {'Exclamatory!' if uses_punctuation > 0.3 else 'Casual/minimal'}
+
+### Sample Messages from {username}:
+{message_samples}
+
+### Instructions:
+1. Match their tone and energy level
+2. Use similar vocabulary and phrases
+3. Maintain their typical message length
+4. Include their characteristic expressions or catchphrases
+5. Match their level of formality/informality
+6. Respond as {username} would, not as an AI assistant
+
+Remember: You ARE {username}. Don't break character or mention that you're an AI."""
+
+        return prompt
+
+    async def generate_response(
+        self,
+        username: str,
+        messages: list[dict[str, any]],
+        prompt: str,
+        temperature: float = 0.8,
+    ) -> str:
+        """
+        Generate a response in the style of the user
+
+        Args:
+            username: The user's name
+            messages: User's message history
+            prompt: The question/prompt to respond to
+            temperature: LLM temperature (0-1)
+
+        Returns:
+            Generated response string
+        """
+        system_prompt = self._build_personality_prompt(username, messages)
+
+        try:
+            if self.provider == "openai":
+                response = await self.client.chat.completions.create(
+                    model=self.model_name,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": prompt},
+                    ],
+                    temperature=temperature,
+                    max_tokens=500,
+                    presence_penalty=0.6,
+                    frequency_penalty=0.3,
+                )
+                return response.choices[0].message.content
+
+            elif self.provider == "anthropic":
+                response = await self.client.messages.create(
+                    model=self.model_name,
+                    system=system_prompt,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=temperature,
+                    max_tokens=500,
+                )
+                return response.content[0].text
+
+        except Exception as e:
+            logger.error(f"Error generating response: {e}")
+            return f"*{username} is thinking too hard and broke something*"
+
+    async def analyze_personality(
+        self, username: str, messages: list[dict[str, any]], stats: dict[str, any]
+    ) -> dict[str, str]:
+        """
+        Analyze a user's personality based on their messages
+
+        Args:
+            username: The user's name
+            messages: User's message history
+            stats: User statistics from analyze_user_message_statistics function
+
+        Returns:
+            Dictionary with personality analysis
+        """
+        # Prepare message samples
+        message_sample = "\n".join([f"- {m['content'][:150]}" for m in messages[:50]])
+
+        # Prepare top words
+        top_words = ", ".join([w["word"] for w in stats["top_words"][:10]])
+
+        # Calculate time span
+        time_span = "Unknown"
+        if stats["first_message_time"] and stats["last_message_time"]:
+            delta = stats["last_message_time"] - stats["first_message_time"]
+            days = delta.days
+            if days > 365:
+                time_span = f"{days // 365} years"
+            elif days > 30:
+                time_span = f"{days // 30} months"
+            else:
+                time_span = f"{days} days"
+
+        analysis_prompt = f"""Analyze the personality of Discord user "{username}" based on their messages.
+
+## Message Statistics:
+- Total messages: {stats['message_count']}
+- Average message length: {stats['avg_message_length']:.0f} characters
+- Total characters written: {stats['total_characters']:,}
+- Active period: {time_span}
+- First message: {stats['first_message_time'].strftime('%Y-%m-%d') if stats['first_message_time'] else 'Unknown'}
+- Last message: {stats['last_message_time'].strftime('%Y-%m-%d') if stats['last_message_time'] else 'Unknown'}
+- Messages with attachments: {stats['messages_with_attachments']} ({stats['messages_with_attachments']/stats['message_count']*100:.1f}%)
+- Messages with reactions: {stats['messages_with_reactions']} ({stats['messages_with_reactions']/stats['message_count']*100:.1f}%)
+- Most used words: {top_words}
+
+## Sample Messages:
+{message_sample}
+
+Provide a personality analysis with these sections:
+1. **Personality Traits** - List 3-4 key personality traits
+2. **Communication Style** - Describe how they communicate
+3. **Interests & Topics** - What they talk about most
+
+Keep each section concise (2-3 sentences). Be specific and avoid generic descriptions."""
+
+        try:
+            if self.provider == "openai":
+                response = await self.client.chat.completions.create(
+                    model=self.model_name,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": "You are a personality analyst. Provide concise, insightful analysis.",
+                        },
+                        {"role": "user", "content": analysis_prompt},
+                    ],
+                    temperature=0.7,
+                    max_tokens=400,
+                )
+                content = response.choices[0].message.content
+
+            elif self.provider == "anthropic":
+                response = await self.client.messages.create(
+                    model=self.model_name,
+                    system="You are a personality analyst. Provide concise, insightful analysis.",
+                    messages=[{"role": "user", "content": analysis_prompt}],
+                    temperature=0.7,
+                    max_tokens=400,
+                )
+                content = response.content[0].text
+
+            # Parse the response into sections
+            sections = self._parse_analysis_sections(content)
+            return sections
+
+        except Exception as e:
+            logger.error(f"Error analyzing personality: {e}")
+            return {
+                "🎭 Personality Traits": "Analysis unavailable",
+                "💬 Communication Style": "Analysis unavailable",
+                "🔑 Interests & Topics": "Analysis unavailable",
+            }
+
+    def _parse_analysis_sections(self, content: str) -> dict[str, str]:
+        """
+        Parse LLM response into structured sections
+
+        Args:
+            content: Raw LLM response
+
+        Returns:
+            Dictionary of section titles and content
+        """
+        sections = {}
+        current_section = None
+        current_content = []
+
+        for line in content.split("\n"):
+            line = line.strip()
+            if not line:
+                continue
+
+            # Check if this is a section header
+            if "**" in line or line.startswith(("1.", "2.", "3.")):
+                # Save previous section
+                if current_section and current_content:
+                    sections[current_section] = " ".join(current_content)
+
+                # Extract section name
+                if "**" in line:
+                    # Extract text between ** markers
+                    match = re.search(r"\*\*(.*?)\*\*", line)
+                    if match:
+                        section_name = match.group(1)
+                        # Add emoji based on section
+                        if "trait" in section_name.lower():
+                            current_section = f"🎭 {section_name}"
+                        elif (
+                            "communication" in section_name.lower()
+                            or "style" in section_name.lower()
+                        ):
+                            current_section = f"💬 {section_name}"
+                        elif (
+                            "interest" in section_name.lower()
+                            or "topic" in section_name.lower()
+                        ):
+                            current_section = f"🔑 {section_name}"
+                        else:
+                            current_section = section_name
+
+                        # Check if there's content on the same line after the header
+                        remaining = line.split("**")[-1].strip(" -:")
+                        if remaining:
+                            current_content = [remaining]
+                        else:
+                            current_content = []
+                elif line[0].isdigit() and "." in line[:3]:
+                    # Numbered section
+                    section_text = line[3:].strip()
+                    if "trait" in section_text.lower():
+                        current_section = "🎭 Personality Traits"
+                    elif "style" in section_text.lower():
+                        current_section = "💬 Communication Style"
+                    elif (
+                        "interest" in section_text.lower()
+                        or "topic" in section_text.lower()
+                    ):
+                        current_section = "🔑 Interests & Topics"
+                    else:
+                        current_section = section_text
+                    current_content = []
+            else:
+                # Add to current section content
+                if current_section:
+                    current_content.append(line)
+
+        # Save last section
+        if current_section and current_content:
+            sections[current_section] = " ".join(current_content)
+
+        # Ensure we have the main sections
+        if not sections:
+            sections = {
+                "🎭 Personality Traits": content[:150],
+                "💬 Communication Style": "Analysis in progress...",
+                "🔑 Interests & Topics": "Analysis in progress...",
+            }
+
+        return sections
