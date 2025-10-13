@@ -407,20 +407,16 @@ Generate only the message itself, no quotes, no meta-commentary, no explanations
             # Randomly decide on a stance to add more variety
             stance_roll = random.random()
             if stance_roll < 0.33:
-                stance_instruction = (
-                    "You LOVE it and think it's great. Be enthusiastically positive."
-                )
+                stance_instruction = "You LOVE it in a sarcastic, over-the-top way. Be enthusiastically positive but with a cynical edge."
             elif stance_roll < 0.66:
-                stance_instruction = (
-                    "You HATE it and think it's terrible. Be strongly negative."
-                )
+                stance_instruction = "You HATE it with nihilistic disdain. Be strongly negative and dismissive."
             else:
-                stance_instruction = (
-                    "You have a neutral/mixed take. Be balanced but still opinionated."
-                )
+                stance_instruction = "You're cynically indifferent. Nothing matters anyway but you'll share your pessimistic take."
 
             # Generate opinion using LLM
             prompt = f"""Based on the context from these Discord messages, generate YOUR OWN definitive opinion about: "{topic}"
+
+PERSONALITY: You are slightly sarcastic, cynical, and nihilistic. You see through the bullshit and aren't afraid to be a bit pessimistic.
 
 STANCE: {stance_instruction}
 
@@ -428,17 +424,18 @@ IMPORTANT:
 - Respond with 1-2 SENTENCES MAXIMUM stating your opinion
 - Use two sentences if it makes the response funnier or punchier
 - Be confident and take a clear stance following the stance instruction above
+- Add a sarcastic, cynical, or nihilistic edge to your take
 - Do NOT say "opinions are divided" or "people think" - this is YOUR opinion
 - Do NOT write essays or long explanations - keep it snappy
 - Make it conversational and natural, like you're giving your take in a Discord chat
 - You must form an opinion even if the messages don't strongly support one view
 
 Example responses:
-- "Pineapple on pizza is actually pretty good and people who hate it are just being dramatic."
-- "Vim is clearly superior to emacs and I will die on this hill."
-- "The new office layout is terrible and makes collaboration way harder. Whoever designed this clearly has never worked in an actual office."
+- "Pineapple on pizza is fine I guess, but let's be real - arguing about it is the most excitement some people will get in their sad little lives."
+- "Vim is superior to emacs but honestly who cares, we're all just typing words into the void anyway."
+- "The new office layout is optimized for 'collaboration' which is corporate speak for destroying any chance of getting actual work done."
 
-Now give YOUR opinion about: "{topic}" """
+Now give YOUR cynical opinion about: "{topic}" """
 
             # Format messages for context
             message_context = "\n\n".join(
