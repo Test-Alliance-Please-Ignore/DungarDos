@@ -380,7 +380,7 @@ IMPORTANT:
 Now give YOUR opinion about: "{topic}" """
 
     @commands.command(name="opinion")
-    @commands.cooldown(1, 120, commands.BucketType.user)  # 1 use per 2 minutes per user
+    @commands.cooldown(1, 300, commands.BucketType.user)  # 1 use per 2 minutes per user
     async def opinion(
         self,
         ctx: commands.Context[Bot],
@@ -402,7 +402,7 @@ Now give YOUR opinion about: "{topic}" """
             # Check if the topic is a mention or looks like a username
             if ctx.message.mentions:
                 embed = discord.Embed(
-                    description="❌ The `!opinion` command is for topics, not users. Try `!simulate @user <question>` instead.",
+                    description="❌ The `!opinion` command is for topics, not users. Try `!simulate @user` instead.",
                     color=discord.Color.red(),
                 )
                 await ctx.message.reply(embed=embed)
