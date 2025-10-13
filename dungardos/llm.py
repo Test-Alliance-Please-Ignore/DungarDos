@@ -188,28 +188,40 @@ Remember: You ARE {username}. Don't break character or mention that you're an AI
             else:
                 time_span = f"{days} days"
 
-        analysis_prompt = f"""Analyze the personality of Discord user "{username}" based on their messages.
+        analysis_prompt = f"""Analyze the personality of Discord user "{username}" from an EVE Online gaming community based on their actual messages.
+
+CONTEXT: This is an EVE Online Discord server, so gaming references are normal. Focus on what makes THIS USER unique.
 
 ## Message Statistics:
 - Total messages: {stats['message_count']}
 - Average message length: {stats['avg_message_length']:.0f} characters
-- Total characters written: {stats['total_characters']:,}
 - Active period: {time_span}
-- First message: {stats['first_message_time'].strftime('%Y-%m-%d') if stats['first_message_time'] else 'Unknown'}
-- Last message: {stats['last_message_time'].strftime('%Y-%m-%d') if stats['last_message_time'] else 'Unknown'}
 - Messages with attachments: {stats['messages_with_attachments']} ({stats['messages_with_attachments']/stats['message_count']*100:.1f}%)
-- Messages with reactions: {stats['messages_with_reactions']} ({stats['messages_with_reactions']/stats['message_count']*100:.1f}%)
 - Most used words: {top_words}
 
-## Sample Messages:
+## Sample Messages (analyze these carefully):
 {message_sample}
 
 Provide a personality analysis with these sections:
-1. **Personality Traits** - List 3-4 key personality traits
-2. **Communication Style** - Describe how they communicate
-3. **Interests & Topics** - What they talk about most
+1. **Personality Traits** - Identify 3-4 SPECIFIC traits based on their actual messages. Look at:
+   - Humor style (dry/sarcastic/goofy/clever/dark)
+   - Social behavior (helpful/antagonistic/mentor/lurker/shitposter)
+   - Emotional expression (enthusiastic/reserved/dramatic/stoic)
+   - AVOID generic terms like "sardonic" or "irreverent"
 
-Keep each section concise (2-3 sentences). Be specific and avoid generic descriptions."""
+2. **Communication Style** - How do they actually write? Look at:
+   - Message length (short quips vs detailed posts)
+   - Grammar/punctuation habits
+   - Use of emoji, memes, or references
+   - Formality level
+
+3. **Interests & Topics** - What do THEY specifically talk about? Look at:
+   - Specific game mechanics, ships, or strategies they mention
+   - Non-gaming topics they bring up
+   - Questions they ask or problems they solve
+   - Inside jokes or recurring themes
+
+BE SPECIFIC. Use direct observations from their messages. Each user should sound different."""
 
         try:
             if self.provider == "openai":

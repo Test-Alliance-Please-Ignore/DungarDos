@@ -28,7 +28,6 @@ class UserEmulator(commands.Cog):
         self.llm: PersonalityLLM = PersonalityLLM("anthropic")
 
     @commands.command(name="psychoanalyze")
-    @commands.cooldown(1, 180, commands.BucketType.user)  # 1 use per 3 minutes per user
     async def psychoanalyze(
         self, ctx: commands.Context[Bot], user: discord.Member, message_count: int = 100
     ):
@@ -330,6 +329,143 @@ Generate only the message itself, no quotes, no meta-commentary, no explanations
             embed = discord.Embed(
                 title="⏱️ Cooldown Active",
                 description=f"You can use `!simulate` again in **{time_str}**",
+                color=discord.Color.orange(),
+            )
+            await ctx.send(embed=embed, delete_after=10)
+
+    @commands.command(name="opinion")
+    @commands.cooldown(1, 120, commands.BucketType.user)  # 1 use per 2 minutes per user
+    async def opinion(
+        self,
+        ctx: commands.Context[Bot],
+        *,
+        topic: str,
+    ):
+        """
+        Ask the bot what it thinks about a topic based on server messages
+        Usage: !opinion pineapple on pizza
+        """
+        if QUIET_MODE:
+            return
+
+        await ctx.defer()
+
+        try:
+            import random
+
+            # Search for messages containing the topic (case insensitive)
+            # Using PostgreSQL full-text search
+            async with self.db_pool.acquire() as conn:
+                search_results = await conn.fetch(
+                    """
+                    SELECT content, username, user_display_name, created_at
+                    FROM discord_messages
+                    WHERE deleted_at IS NULL
+                      AND content IS NOT NULL
+                      AND content != ''
+                      AND to_tsvector('english', content) @@ plainto_tsquery('english', $1)
+                    ORDER BY created_at DESC
+                    LIMIT 200
+                    """,
+                    topic,
+                )
+
+            if len(search_results) < 5:
+                embed = discord.Embed(
+                    title="🤔 Not Enough Data",
+                    description=f"I couldn't find enough messages about **{topic}** to form an opinion.\n\nFound: {len(search_results)} messages (need at least 5)",
+                    color=discord.Color.orange(),
+                )
+                await ctx.send(embed=embed)
+                return
+
+            # Convert to list of dicts and sample
+            all_messages = [dict(row) for row in search_results]
+
+            # Mix old and new messages
+            sample_size = min(50, len(all_messages))
+            if len(all_messages) > sample_size:
+                # Take a mix from different time periods
+                midpoint = len(all_messages) // 2
+                recent = all_messages[:midpoint]
+                old = all_messages[midpoint:]
+
+                recent_count = sample_size // 2
+                old_count = sample_size - recent_count
+
+                sampled = []
+                if len(recent) > 0:
+                    sampled.extend(
+                        random.sample(recent, min(recent_count, len(recent)))
+                    )
+                if len(old) > 0:
+                    sampled.extend(random.sample(old, min(old_count, len(old))))
+                random.shuffle(sampled)
+            else:
+                sampled = all_messages
+
+            # Generate opinion using LLM
+            prompt = f"""Based on the context from these Discord messages, generate YOUR OWN definitive opinion about: "{topic}"
+
+IMPORTANT:
+- Respond with a SINGLE SENTENCE stating your opinion
+- Be confident and take a clear stance (positive, negative, or neutral)
+- Do NOT say "opinions are divided" or "people think" - this is YOUR opinion
+- Do NOT provide analysis or explanation - just state your opinion
+- Make it conversational and natural, like you're giving your take in a Discord chat
+- You must form an opinion even if the messages don't strongly support one view
+
+Example responses:
+- "Pineapple on pizza is actually pretty good and people who hate it are just being dramatic."
+- "Vim is clearly superior to emacs and I will die on this hill."
+- "The new office layout is terrible and makes collaboration way harder."
+
+Now give YOUR opinion about: "{topic}" """
+
+            # Format messages for context
+            message_context = "\n\n".join(
+                [f"[{msg['username']}]: {msg['content'][:200]}" for msg in sampled]
+            )
+
+            full_prompt = f"{prompt}\n\nContext messages:\n{message_context}"
+
+            response = await self.llm.generate_response(
+                username="Server Bot",
+                messages=sampled,
+                prompt=full_prompt,
+                temperature=0.9,
+            )
+
+            # Send response
+            embed = discord.Embed(
+                title=f"💭 My Opinion: {topic}",
+                description=response,
+                color=discord.Color.blue(),
+            )
+            await ctx.send(embed=embed)
+
+        except Exception as e:
+            logger.error(f"Error in bot_opinion: {e}", exc_info=True)
+            embed = discord.Embed(
+                description=f"❌ Error: {str(e)}", color=discord.Color.red()
+            )
+            await ctx.send(embed=embed)
+
+    @opinion.error
+    async def opinion_error(self, ctx: commands.Context[Bot], error):
+        """Handle errors for opinion command"""
+        if isinstance(error, commands.CommandOnCooldown):
+            minutes = int(error.retry_after // 60)
+            seconds = int(error.retry_after % 60)
+
+            if minutes > 0:
+                time_str = f"{minutes}m {seconds}s"
+            else:
+                time_str = f"{seconds}s"
+
+            embed = discord.Embed(
+                title="⏱️ Cooldown Active",
+                description=f"You can use `!opinion` again in **{time_str}**",
                 color=discord.Color.orange(),
             )
             await ctx.send(embed=embed, delete_after=10)
