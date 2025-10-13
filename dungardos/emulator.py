@@ -404,21 +404,39 @@ Generate only the message itself, no quotes, no meta-commentary, no explanations
             else:
                 sampled = all_messages
 
+            # Randomly decide on a stance to add more variety
+            stance_roll = random.random()
+            if stance_roll < 0.33:
+                stance_instruction = (
+                    "You LOVE it and think it's great. Be enthusiastically positive."
+                )
+            elif stance_roll < 0.66:
+                stance_instruction = (
+                    "You HATE it and think it's terrible. Be strongly negative."
+                )
+            else:
+                stance_instruction = (
+                    "You have a neutral/mixed take. Be balanced but still opinionated."
+                )
+
             # Generate opinion using LLM
             prompt = f"""Based on the context from these Discord messages, generate YOUR OWN definitive opinion about: "{topic}"
 
+STANCE: {stance_instruction}
+
 IMPORTANT:
-- Respond with a SINGLE SENTENCE stating your opinion
-- Be confident and take a clear stance (positive, negative, or neutral)
+- Respond with 1-2 SENTENCES MAXIMUM stating your opinion
+- Use two sentences if it makes the response funnier or punchier
+- Be confident and take a clear stance following the stance instruction above
 - Do NOT say "opinions are divided" or "people think" - this is YOUR opinion
-- Do NOT provide analysis or explanation - just state your opinion
+- Do NOT write essays or long explanations - keep it snappy
 - Make it conversational and natural, like you're giving your take in a Discord chat
 - You must form an opinion even if the messages don't strongly support one view
 
 Example responses:
 - "Pineapple on pizza is actually pretty good and people who hate it are just being dramatic."
 - "Vim is clearly superior to emacs and I will die on this hill."
-- "The new office layout is terrible and makes collaboration way harder."
+- "The new office layout is terrible and makes collaboration way harder. Whoever designed this clearly has never worked in an actual office."
 
 Now give YOUR opinion about: "{topic}" """
 
