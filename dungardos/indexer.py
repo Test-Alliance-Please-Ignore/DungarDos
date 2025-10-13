@@ -455,12 +455,14 @@ class MessageIndexer(commands.Cog):
         elif before_datetime:
             time_filter_msg = f" before {before}"
 
-        await ctx.send(
+        progress_msg = await ctx.send(
             f"Starting to index {limit_msg} from {channel.mention}{time_filter_msg}..."
         )
 
         count = 0
         messages = []
+        last_update = 0
+        update_interval = 100  # Update progress every 100 messages
 
         try:
             # Use Discord API's time filtering
@@ -491,6 +493,23 @@ class MessageIndexer(commands.Cog):
                     )
                     messages.clear()
 
+                    # Update progress message periodically
+                    if count - last_update >= update_interval:
+                        try:
+                            if limit:
+                                progress_pct = (count / limit) * 100
+                                await progress_msg.edit(
+                                    content=f"📊 Indexing progress: **{count:,}** / **{limit:,}** messages ({progress_pct:.1f}%)"
+                                )
+                            else:
+                                await progress_msg.edit(
+                                    content=f"📊 Indexing progress: **{count:,}** messages indexed..."
+                                )
+                            last_update = count
+                        except discord.errors.NotFound:
+                            # Message was deleted, continue without updates
+                            pass
+
             # Process remaining messages
             if messages:
                 # Sort by user_id for consistent lock ordering
@@ -501,8 +520,8 @@ class MessageIndexer(commands.Cog):
                         for msg in messages:
                             await self.process_message(msg, conn)
 
-            await ctx.send(
-                f"✅ Successfully indexed {count} messages from {channel.mention}{time_filter_msg}"
+            await progress_msg.edit(
+                content=f"✅ Successfully indexed **{count:,}** messages from {channel.mention}{time_filter_msg}"
             )
 
         except Exception as e:

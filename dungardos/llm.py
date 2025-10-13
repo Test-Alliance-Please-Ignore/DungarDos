@@ -4,6 +4,7 @@ import os
 import re
 from datetime import datetime
 
+import numpy as np
 import tiktoken
 from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI

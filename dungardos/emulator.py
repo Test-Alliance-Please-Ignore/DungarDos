@@ -127,16 +127,48 @@ class UserEmulator(commands.Cog):
         await ctx.defer()
 
         try:
-            messages = await self.db_pool.get_messages_by_user_id(user.id, limit=200)
+            import random
 
-            if len(messages) < 20:
+            # Get a larger sample to mix old and new messages
+            all_messages = await self.db_pool.get_messages_by_user_id(
+                user.id, limit=500
+            )
+
+            if len(all_messages) < 20:
                 embed = discord.Embed(
-                    description=f"⚠️ {user.mention} needs at least 20 messages for accurate personality modeling.\nCurrent count: {len(messages)}",
+                    description=f"⚠️ {user.mention} needs at least 20 messages for accurate personality modeling.\nCurrent count: {len(all_messages)}",
                     color=discord.Color.orange(),
                 )
                 await ctx.send(embed=embed)
 
                 return
+
+            # Mix old and new messages to avoid recency bias
+            # Take 50% from recent messages, 50% from older messages
+            total_to_sample = min(200, len(all_messages))
+            recent_count = total_to_sample // 2
+            old_count = total_to_sample - recent_count
+
+            # Split messages into recent and old halves
+            midpoint = len(all_messages) // 2
+            recent_messages = all_messages[:midpoint]
+            old_messages = all_messages[midpoint:]
+
+            # Sample from each half
+            messages = []
+            if len(recent_messages) > 0:
+                messages.extend(
+                    random.sample(
+                        recent_messages, min(recent_count, len(recent_messages))
+                    )
+                )
+            if len(old_messages) > 0:
+                messages.extend(
+                    random.sample(old_messages, min(old_count, len(old_messages)))
+                )
+
+            # Shuffle the combined list
+            random.shuffle(messages)
 
             response = await self.llm.generate_response(
                 username=user.name, messages=messages, prompt=question
@@ -214,9 +246,33 @@ class UserEmulator(commands.Cog):
                 await ctx.send(embed=embed)
                 return
 
-            # Randomly sample messages for variety - use random sample size for more variation
+            # Mix old and new messages to avoid recency bias
+            # Use random sample size for more variation (50-150 messages)
             sample_size = random.randint(50, 150)
-            messages = random.sample(all_messages, min(sample_size, len(all_messages)))
+            total_to_sample = min(sample_size, len(all_messages))
+            recent_count = total_to_sample // 2
+            old_count = total_to_sample - recent_count
+
+            # Split messages into recent and old halves
+            midpoint = len(all_messages) // 2
+            recent_messages = all_messages[:midpoint]
+            old_messages = all_messages[midpoint:]
+
+            # Sample from each half
+            messages = []
+            if len(recent_messages) > 0:
+                messages.extend(
+                    random.sample(
+                        recent_messages, min(recent_count, len(recent_messages))
+                    )
+                )
+            if len(old_messages) > 0:
+                messages.extend(
+                    random.sample(old_messages, min(old_count, len(old_messages)))
+                )
+
+            # Shuffle the combined list
+            random.shuffle(messages)
 
             # Generate a spontaneous message
             prompt = """Generate a NEW, ORIGINAL message that this user might say, matching their style and personality.

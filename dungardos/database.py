@@ -124,6 +124,11 @@ class DatabasePool:
             logger.error(f"Failed to query messages by user_id {user_id}: {e}")
             raise
 
+    async def get_message_count(self) -> int:
+        async with self.acquire() as conn:
+            results = await conn.fetch("SELECT COUNT(*) from discord_messages")
+            return [x for x in results][0]
+
     async def get_messages_by_username(
         self,
         username: str,
