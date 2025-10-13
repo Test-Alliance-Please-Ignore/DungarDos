@@ -68,14 +68,26 @@ class UserEmulator(commands.Cog):
             else:
                 time_span = f"{days} days"
 
+        # Calculate percentages safely
+        if stats["message_count"] > 0:
+            attachment_pct = (
+                stats["messages_with_attachments"] / stats["message_count"] * 100
+            )
+            reaction_pct = (
+                stats["messages_with_reactions"] / stats["message_count"] * 100
+            )
+        else:
+            attachment_pct = 0.0
+            reaction_pct = 0.0
+
         embed.add_field(
             name="📊 Message Statistics",
             value=f"**Total Messages:** {stats['message_count']:,}\n"
             f"**Avg Length:** {stats['avg_message_length']:.0f} chars\n"
             f"**Total Characters:** {stats['total_characters']:,}\n"
             f"**Active Period:** {time_span}\n"
-            f"**With Attachments:** {stats['messages_with_attachments']} ({stats['messages_with_attachments']/stats['message_count']*100:.1f}%)\n"
-            f"**With Reactions:** {stats['messages_with_reactions']} ({stats['messages_with_reactions']/stats['message_count']*100:.1f}%)",
+            f"**With Attachments:** {stats['messages_with_attachments']} ({attachment_pct:.1f}%)\n"
+            f"**With Reactions:** {stats['messages_with_reactions']} ({reaction_pct:.1f}%)",
             inline=False,
         )
 
@@ -333,6 +345,40 @@ Generate only the message itself, no quotes, no meta-commentary, no explanations
             )
             await ctx.message.reply(embed=embed, delete_after=10)
 
+    def _build_opinion_prompt(
+        self, topic: str, stance_instruction: str, has_context: bool = False
+    ) -> str:
+        """
+        Build the opinion generation prompt with consistent formatting
+        """
+        if has_context:
+            return f"""Based on the context from these Discord messages, generate YOUR OWN definitive opinion about: "{topic}"
+
+STANCE: {stance_instruction}
+
+IMPORTANT:
+- Respond with 1-2 SENTENCES MAXIMUM stating your opinion
+- Match the overall sentiment and tone reflected in the messages
+- Be confident and take a clear stance following the stance instruction above
+- Do NOT say "opinions are divided" or "people think" - this is YOUR opinion
+- Do NOT write essays or long explanations - keep it snappy
+- Make it conversational and natural, like you're giving your take in a Discord chat
+
+Now give YOUR opinion about: "{topic}" """
+        else:
+            return f"""Generate YOUR OWN definitive opinion about: "{topic}"
+
+STANCE: {stance_instruction}
+
+IMPORTANT:
+- Respond with 1-2 SENTENCES MAXIMUM stating your opinion
+- Be confident and take a clear stance following the stance instruction above
+- Do NOT say "opinions are divided" or "people think" - this is YOUR opinion
+- Do NOT write essays or long explanations - keep it snappy
+- Make it conversational and natural, like you're giving your take in a Discord chat
+
+Now give YOUR opinion about: "{topic}" """
+
     @commands.command(name="opinion")
     @commands.cooldown(1, 120, commands.BucketType.user)  # 1 use per 2 minutes per user
     async def opinion(
@@ -370,17 +416,42 @@ Generate only the message itself, no quotes, no meta-commentary, no explanations
                     topic,
                 )
 
+            # Convert to list of dicts
+            all_messages = [dict(row) for row in search_results]
+
+            # If not enough data, generate opinion with random sentiment anyway
             if len(search_results) < 5:
-                embed = discord.Embed(
-                    title="🤔 Not Enough Data",
-                    description=f"I couldn't find enough messages about **{topic}** to form an opinion.\n\nFound: {len(search_results)} messages (need at least 5)",
-                    color=discord.Color.orange(),
+                # Pick a random strong stance since we have no data
+                stance_roll = random.random()
+                if stance_roll < 0.25:
+                    stance_instruction = "You LOVE it passionately and think it's amazing. Be extremely enthusiastic but with a cynical edge."
+                elif stance_roll < 0.5:
+                    stance_instruction = "You absolutely DESPISE it with burning hatred. Be extremely negative and dismissive."
+                elif stance_roll < 0.75:
+                    stance_instruction = "You think it's completely overrated and don't understand the hype. Be sarcastically dismissive."
+                else:
+                    stance_instruction = "You're utterly indifferent because nothing matters. Be nihilistically apathetic."
+
+                # Generate opinion without context
+                prompt = self._build_opinion_prompt(
+                    topic, stance_instruction, has_context=False
                 )
+
+                response = await self.llm.generate_response(
+                    username="Server Bot",
+                    messages=[],
+                    prompt=prompt,
+                    temperature=0.95,
+                )
+
+                embed = discord.Embed(
+                    title=f"💭 My Opinion: {topic}",
+                    description=response,
+                    color=discord.Color.blue(),
+                )
+
                 await ctx.send(embed=embed)
                 return
-
-            # Convert to list of dicts and sample
-            all_messages = [dict(row) for row in search_results]
 
             # Mix old and new messages
             sample_size = min(50, len(all_messages))
@@ -406,36 +477,17 @@ Generate only the message itself, no quotes, no meta-commentary, no explanations
 
             # Randomly decide on a stance to add more variety
             stance_roll = random.random()
-            if stance_roll < 0.33:
-                stance_instruction = "You LOVE it in a sarcastic, over-the-top way. Be enthusiastically positive but with a cynical edge."
-            elif stance_roll < 0.66:
-                stance_instruction = "You HATE it with nihilistic disdain. Be strongly negative and dismissive."
+            if stance_roll < 0.4:
+                stance_instruction = "You genuinely like it but express it with a slightly sarcastic edge. Be positive with a hint of cynicism."
+            elif stance_roll < 0.7:
+                stance_instruction = "You don't like it and think it's overrated. Be negative but not over-the-top hateful."
             else:
-                stance_instruction = "You're cynically indifferent. Nothing matters anyway but you'll share your pessimistic take."
+                stance_instruction = "You're cynically indifferent or mildly amused. Give a dry, detached take."
 
             # Generate opinion using LLM
-            prompt = f"""Based on the context from these Discord messages, generate YOUR OWN definitive opinion about: "{topic}"
-
-PERSONALITY: You are slightly sarcastic, cynical, and nihilistic. You see through the bullshit and aren't afraid to be a bit pessimistic.
-
-STANCE: {stance_instruction}
-
-IMPORTANT:
-- Respond with 1-2 SENTENCES MAXIMUM stating your opinion
-- Use two sentences if it makes the response funnier or punchier
-- Be confident and take a clear stance following the stance instruction above
-- Add a sarcastic, cynical, or nihilistic edge to your take
-- Do NOT say "opinions are divided" or "people think" - this is YOUR opinion
-- Do NOT write essays or long explanations - keep it snappy
-- Make it conversational and natural, like you're giving your take in a Discord chat
-- You must form an opinion even if the messages don't strongly support one view
-
-Example responses:
-- "Pineapple on pizza is fine I guess, but let's be real - arguing about it is the most excitement some people will get in their sad little lives."
-- "Vim is superior to emacs but honestly who cares, we're all just typing words into the void anyway."
-- "The new office layout is optimized for 'collaboration' which is corporate speak for destroying any chance of getting actual work done."
-
-Now give YOUR cynical opinion about: "{topic}" """
+            prompt = self._build_opinion_prompt(
+                topic, stance_instruction, has_context=True
+            )
 
             # Format messages for context
             message_context = "\n\n".join(

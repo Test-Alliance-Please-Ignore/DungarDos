@@ -67,21 +67,45 @@ class PersonalityLLM:
             for m in message_texts
             for char in m
         )
-        uses_caps = sum(
-            1
-            for m in message_texts
-            if any(word.isupper() and len(word) > 1 for word in m.split())
-        ) / len(message_texts)
-        uses_punctuation = sum(
-            1 for m in message_texts if m.strip().endswith(("!", "?", "..."))
-        ) / len(message_texts)
+
+        # Safely calculate ratios, avoiding division by zero
+        if len(message_texts) > 0:
+            uses_caps = sum(
+                1
+                for m in message_texts
+                if any(word.isupper() and len(word) > 1 for word in m.split())
+            ) / len(message_texts)
+            uses_punctuation = sum(
+                1 for m in message_texts if m.strip().endswith(("!", "?", "..."))
+            ) / len(message_texts)
+        else:
+            uses_caps = 0.0
+            uses_punctuation = 0.0
 
         # Create message samples
         message_samples = "\n".join(
             [f"- {m['content'][:200]}" for m in sample_messages[:20]]
         )
 
+        # Randomly select a personality variation to add variety
+        import random
+
+        mood_roll = random.random()
+
+        if mood_roll < 0.2:
+            mood_instruction = "You're feeling particularly energetic and enthusiastic today. Amp up their natural energy level a bit."
+        elif mood_roll < 0.4:
+            mood_instruction = "You're in a more laid-back, chill mood. Be a bit more relaxed and casual than usual."
+        elif mood_roll < 0.6:
+            mood_instruction = "You're feeling slightly grumpy or sarcastic today. Add a bit more edge to your responses."
+        elif mood_roll < 0.8:
+            mood_instruction = "You're in a helpful, friendly mood. Be a bit more supportive and collaborative."
+        else:
+            mood_instruction = "You're feeling deadpan and dry today. Keep your humor understated and matter-of-fact."
+
         prompt = f"""You are roleplaying as {username}, a Discord user. Based on their actual message history, you should mimic their personality, writing style, and typical responses.
+
+MOOD: {mood_instruction}
 
 ## Personality Profile for {username}
 
@@ -95,7 +119,7 @@ class PersonalityLLM:
 {message_samples}
 
 ### Instructions:
-1. Match their tone and energy level
+1. Match their tone and energy level (with the mood variation noted above)
 2. Use similar vocabulary and phrases
 3. Maintain their typical message length
 4. Include their characteristic expressions or catchphrases
