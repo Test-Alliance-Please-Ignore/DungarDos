@@ -399,6 +399,15 @@ Now give YOUR opinion about: "{topic}" """
         try:
             import random
 
+            # Check if the topic is a mention or looks like a username
+            if ctx.message.mentions:
+                embed = discord.Embed(
+                    description="❌ The `!opinion` command is for topics, not users. Try `!simulate @user <question>` instead.",
+                    color=discord.Color.red(),
+                )
+                await ctx.message.reply(embed=embed)
+                return
+
             # Search for messages containing the topic (case insensitive)
             # Using PostgreSQL full-text search
             async with self.db_pool.acquire() as conn:
