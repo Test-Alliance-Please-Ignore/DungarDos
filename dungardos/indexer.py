@@ -545,7 +545,7 @@ class MessageIndexer(commands.Cog):
                 description=f"You can use `!index_history` again in **{time_str}**",
                 color=discord.Color.orange(),
             )
-            await ctx.send(embed=embed, delete_after=10)
+            await ctx.message.reply(embed=embed, delete_after=10)
 
     @commands.command(name="index_server")
     @commands.has_permissions(administrator=True)
@@ -620,4 +620,4 @@ class MessageIndexer(commands.Cog):
                 description=f"The entire server can use `!index_server` again in **{time_str}**",
                 color=discord.Color.orange(),
             )
-            await ctx.send(embed=embed, delete_after=10)
+            await ctx.message.reply(embed=embed, delete_after=10)

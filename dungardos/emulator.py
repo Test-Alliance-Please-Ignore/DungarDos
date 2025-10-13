@@ -105,7 +105,7 @@ class UserEmulator(commands.Cog):
                 description=f"You can use `!psychoanalyze` again in **{time_str}**",
                 color=discord.Color.orange(),
             )
-            await ctx.send(embed=embed, delete_after=10)
+            await ctx.message.reply(embed=embed, delete_after=10)
 
     @commands.command(name="ask")
     @commands.cooldown(1, 120, commands.BucketType.user)  # 1 use per 2 minutes per user
@@ -211,7 +211,7 @@ class UserEmulator(commands.Cog):
                 description=f"You can use `!ask` again in **{time_str}**",
                 color=discord.Color.orange(),
             )
-            await ctx.send(embed=embed, delete_after=10)
+            await ctx.message.reply(embed=embed, delete_after=10)
 
     @commands.command(name="simulate")
     @commands.cooldown(1, 60, commands.BucketType.user)  # 1 use per 1 minute per user
@@ -331,7 +331,7 @@ Generate only the message itself, no quotes, no meta-commentary, no explanations
                 description=f"You can use `!simulate` again in **{time_str}**",
                 color=discord.Color.orange(),
             )
-            await ctx.send(embed=embed, delete_after=10)
+            await ctx.message.reply(embed=embed, delete_after=10)
 
     @commands.command(name="opinion")
     @commands.cooldown(1, 120, commands.BucketType.user)  # 1 use per 2 minutes per user
@@ -486,4 +486,4 @@ Now give YOUR opinion about: "{topic}" """
                 description=f"You can use `!opinion` again in **{time_str}**",
                 color=discord.Color.orange(),
             )
-            await ctx.send(embed=embed, delete_after=10)
+            await ctx.message.reply(embed=embed, delete_after=10)
