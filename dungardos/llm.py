@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import random
 import re
 from datetime import datetime
 
@@ -133,8 +134,6 @@ class PersonalityLLM:
         )
 
         # Randomly select a personality variation to add variety
-        import random
-
         mood_roll = random.random()
 
         if mood_roll < 0.2:

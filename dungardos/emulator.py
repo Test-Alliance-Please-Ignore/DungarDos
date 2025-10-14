@@ -5,6 +5,7 @@ Discord message cog for emulating users
 import asyncio
 import json
 import logging
+import random
 from datetime import datetime, timezone
 
 import asyncpg
@@ -143,8 +144,6 @@ class UserEmulator(commands.Cog):
         await ctx.defer()
 
         try:
-            import random
-
             # Get a larger sample to mix old and new messages
             all_messages = await self.db_pool.get_messages_by_user_id(
                 user.id, limit=500
@@ -248,8 +247,6 @@ class UserEmulator(commands.Cog):
 
         try:
             # Get a larger sample and randomly select from it
-            import random
-
             all_messages = await self.db_pool.get_messages_by_user_id(
                 user.id, limit=500
             )
@@ -409,8 +406,6 @@ Now give YOUR opinion about: "{topic}" """
         await ctx.defer()
 
         try:
-            import random
-
             # Check if the topic is a mention or looks like a username
             if ctx.message.mentions:
                 embed = discord.Embed(

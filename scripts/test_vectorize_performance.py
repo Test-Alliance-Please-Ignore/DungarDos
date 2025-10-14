@@ -6,6 +6,7 @@ Tests both batch and parallel embedding generation.
 
 import asyncio
 import time
+import traceback
 from datetime import datetime
 
 from dungardos.vectorize import VectorizeClient
@@ -77,7 +78,6 @@ def main():
         print("\n❌ Test interrupted")
     except Exception as e:
         print(f"\n❌ Test failed: {e}")
-        import traceback
         traceback.print_exc()
 
 

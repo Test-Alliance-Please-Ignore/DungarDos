@@ -9,6 +9,7 @@ Usage:
 
 import asyncio
 import sys
+import traceback
 
 import httpx
 
@@ -121,7 +122,6 @@ async def recreate_index():
 
         except Exception as e:
             print(f"   ❌ Failed to create index: {e}")
-            import traceback
             traceback.print_exc()
             sys.exit(1)
 
@@ -135,7 +135,6 @@ def main():
         sys.exit(1)
     except Exception as e:
         print(f"\n❌ Unexpected error: {e}")
-        import traceback
         traceback.print_exc()
         sys.exit(1)
 
