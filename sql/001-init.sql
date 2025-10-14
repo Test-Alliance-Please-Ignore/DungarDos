@@ -161,3 +161,52 @@ ALTER TABLE discord_messages
     FOREIGN KEY (user_id)
     REFERENCES discord_users(user_id)
     ON DELETE CASCADE;
+
+-- Indexing checkpoint table for resumable indexing operations
+CREATE TABLE IF NOT EXISTS indexing_checkpoints (
+    checkpoint_id SERIAL PRIMARY KEY,
+    channel_id BIGINT NOT NULL,
+    channel_name VARCHAR(256),
+    guild_id BIGINT,
+    guild_name VARCHAR(256),
+
+    -- User who started the indexing
+    started_by_user_id BIGINT NOT NULL,
+    started_by_username VARCHAR(256) NOT NULL,
+
+    -- Indexing parameters
+    target_limit INT, -- NULL means no limit (infinite)
+    after_datetime TIMESTAMP WITH TIME ZONE, -- Filter: messages after this time
+    before_datetime TIMESTAMP WITH TIME ZONE, -- Filter: messages before this time
+
+    -- Progress tracking
+    messages_indexed INT DEFAULT 0,
+    last_message_id BIGINT, -- Last message ID that was successfully indexed
+    last_message_timestamp TIMESTAMP WITH TIME ZONE, -- Timestamp of last indexed message
+
+    -- Status tracking
+    status VARCHAR(50) NOT NULL DEFAULT 'in_progress', -- 'in_progress', 'completed', 'failed', 'paused'
+    error_message TEXT, -- If failed, store the error
+
+    -- Timing
+    started_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    completed_at TIMESTAMP WITH TIME ZONE,
+
+    -- Performance metrics
+    avg_rate_msg_per_sec FLOAT, -- Average indexing rate
+    total_db_time_seconds FLOAT, -- Total time spent on DB operations
+    rate_limited_count INT DEFAULT 0 -- How many times we hit rate limits
+);
+
+-- Index for finding active checkpoints by channel
+CREATE INDEX idx_indexing_checkpoints_channel_status
+    ON indexing_checkpoints(channel_id, status);
+
+-- Index for finding checkpoints by user
+CREATE INDEX idx_indexing_checkpoints_user
+    ON indexing_checkpoints(started_by_user_id);
+
+-- Index for cleanup of old completed checkpoints
+CREATE INDEX idx_indexing_checkpoints_completed_at
+    ON indexing_checkpoints(completed_at);

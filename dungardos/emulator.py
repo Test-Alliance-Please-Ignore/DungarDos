@@ -42,8 +42,12 @@ class UserEmulator(commands.Cog):
             await ctx.message.reply("What user?")
             return
 
+        # Use stratified sampling to get messages spread across user's entire history
         messages = await self.db_pool.get_messages_by_username(
-            user.name, limit=message_count, include_deleted=False
+            user.name,
+            limit=message_count,
+            include_deleted=False,
+            stratified_sample=True,
         )
         stats = await self.db_pool.analyze_user_message_statistics(user_id=user.id)
 

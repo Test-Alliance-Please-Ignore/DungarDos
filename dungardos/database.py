@@ -137,6 +137,7 @@ class DatabasePool:
         include_deleted: bool = False,
         start_date: datetime | None = None,
         end_date: datetime | None = None,
+        stratified_sample: bool = False,
     ) -> list[dict]:
         """
         Query messages by username
@@ -148,51 +149,103 @@ class DatabasePool:
             include_deleted: Whether to include soft-deleted messages
             start_date: Filter messages after this date (inclusive)
             end_date: Filter messages before this date (inclusive)
+            stratified_sample: If True, sample messages evenly across time periods instead of most recent
 
         Returns:
             List of message dictionaries
         """
-        query = """
-            SELECT
-                message_id, user_id, username, user_discriminator, user_display_name,
-                guild_id, guild_name, channel_id, channel_name, channel_type,
-                content, content_length, created_at, edited_at, deleted_at, indexed_at,
-                message_type, is_pinned, is_bot, has_attachments, attachment_count,
-                has_embeds, embed_count, has_reactions, reaction_count,
-                mention_everyone, mention_count, reference_message_id, reference_user_id,
-                thread_id, thread_name, raw_data, attachments, embeds, reactions, mentions
-            FROM discord_messages
-            WHERE username = $1
-        """
+        if stratified_sample:
+            # Use stratified sampling to get messages spread across the user's history
+            query = """
+                WITH user_messages AS (
+                    SELECT
+                        message_id, user_id, username, user_discriminator, user_display_name,
+                        guild_id, guild_name, channel_id, channel_name, channel_type,
+                        content, content_length, created_at, edited_at, deleted_at, indexed_at,
+                        message_type, is_pinned, is_bot, has_attachments, attachment_count,
+                        has_embeds, embed_count, has_reactions, reaction_count,
+                        mention_everyone, mention_count, reference_message_id, reference_user_id,
+                        thread_id, thread_name, raw_data, attachments, embeds, reactions, mentions,
+                        ROW_NUMBER() OVER (ORDER BY created_at) as row_num,
+                        COUNT(*) OVER () as total_count
+                    FROM discord_messages
+                    WHERE username = $1
+            """
 
-        params = [username]
-        param_count = 1
+            params = [username]
+            param_count = 1
 
-        # Add deleted filter
-        if not include_deleted:
-            query += " AND deleted_at IS NULL"
+            # Add deleted filter
+            if not include_deleted:
+                query += " AND deleted_at IS NULL"
 
-        # Add date filters
-        if start_date:
+            # Add date filters
+            if start_date:
+                param_count += 1
+                query += f" AND created_at >= ${param_count}"
+                params.append(start_date)
+
+            if end_date:
+                param_count += 1
+                query += f" AND created_at <= ${param_count}"
+                params.append(end_date)
+
+            # Close the CTE and select evenly spaced messages
             param_count += 1
-            query += f" AND created_at >= ${param_count}"
-            params.append(start_date)
+            query += f"""
+                )
+                SELECT *
+                FROM user_messages
+                WHERE row_num % GREATEST(1, total_count / ${param_count}) = 0
+                   OR row_num = total_count  -- Always include the most recent message
+                ORDER BY created_at
+                LIMIT ${param_count}
+            """
+            params.append(limit)
 
-        if end_date:
+        else:
+            # Original behavior: most recent messages
+            query = """
+                SELECT
+                    message_id, user_id, username, user_discriminator, user_display_name,
+                    guild_id, guild_name, channel_id, channel_name, channel_type,
+                    content, content_length, created_at, edited_at, deleted_at, indexed_at,
+                    message_type, is_pinned, is_bot, has_attachments, attachment_count,
+                    has_embeds, embed_count, has_reactions, reaction_count,
+                    mention_everyone, mention_count, reference_message_id, reference_user_id,
+                    thread_id, thread_name, raw_data, attachments, embeds, reactions, mentions
+                FROM discord_messages
+                WHERE username = $1
+            """
+
+            params = [username]
+            param_count = 1
+
+            # Add deleted filter
+            if not include_deleted:
+                query += " AND deleted_at IS NULL"
+
+            # Add date filters
+            if start_date:
+                param_count += 1
+                query += f" AND created_at >= ${param_count}"
+                params.append(start_date)
+
+            if end_date:
+                param_count += 1
+                query += f" AND created_at <= ${param_count}"
+                params.append(end_date)
+
+            # Add ordering and pagination
+            query += " ORDER BY created_at DESC"
+
             param_count += 1
-            query += f" AND created_at <= ${param_count}"
-            params.append(end_date)
+            query += f" LIMIT ${param_count}"
+            params.append(limit)
 
-        # Add ordering and pagination
-        query += " ORDER BY created_at DESC"
-
-        param_count += 1
-        query += f" LIMIT ${param_count}"
-        params.append(limit)
-
-        param_count += 1
-        query += f" OFFSET ${param_count}"
-        params.append(offset)
+            param_count += 1
+            query += f" OFFSET ${param_count}"
+            params.append(offset)
 
         try:
             async with self.acquire() as conn:

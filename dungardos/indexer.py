@@ -5,7 +5,7 @@ Discord message indexing cog for capturing and storing messages
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import asyncpg
 import discord
@@ -76,10 +76,11 @@ class MessageIndexer(commands.Cog):
         except Exception as e:
             logger.error(f"Failed to insert/update user {user.id}: {e}")
 
-    async def process_message(self, message: discord.Message, conn: asyncpg.Connection):
-        """Process a single message for insertion"""
+    async def _insert_message_only(
+        self, message: discord.Message, conn: asyncpg.Connection
+    ):
+        """Insert a message without handling user insertion (assumes user already exists)"""
         try:
-
             if self.bot.user and message.author.id == self.bot.user.id:
                 return
 
@@ -87,16 +88,10 @@ class MessageIndexer(commands.Cog):
                 isinstance(message.channel, discord.TextChannel)
                 and message.channel.name not in ALLOWED_CHANNELS
             ):
-                logger.info(
-                    f"Ignoring message from ignored channel {message.channel.name}"
-                )
                 return
 
             if message.content.startswith("!"):
                 return
-
-            # First, ensure the user exists
-            await self.insert_user_if_not_exists(message.author, conn)
 
             # Prepare message data
             guild = message.guild
@@ -289,6 +284,13 @@ class MessageIndexer(commands.Cog):
             logger.error(f"Failed to process message {message.id}: {e}")
             raise
 
+    async def process_message(self, message: discord.Message, conn: asyncpg.Connection):
+        """Process a single message for insertion (includes user insertion)"""
+        # First, ensure the user exists
+        await self.insert_user_if_not_exists(message.author, conn)
+        # Then insert the message
+        await self._insert_message_only(message, conn)
+
     async def flush_message_buffer(self):
         """Flush the message buffer to the database"""
         async with self.buffer_lock:
@@ -455,14 +457,115 @@ class MessageIndexer(commands.Cog):
         elif before_datetime:
             time_filter_msg = f" before {before}"
 
+        # Check for existing in-progress checkpoint for this channel
+        checkpoint_id = None
+        resume_from_message_id = None
+        resume_count = 0
+
+        async with self.db_pool.acquire() as conn:
+            existing_checkpoint = await conn.fetchrow(
+                """
+                SELECT checkpoint_id, messages_indexed, last_message_id, last_message_timestamp
+                FROM indexing_checkpoints
+                WHERE channel_id = $1 AND status = 'in_progress'
+                ORDER BY started_at DESC
+                LIMIT 1
+                """,
+                channel.id,
+            )
+
+            if existing_checkpoint:
+                # Ask user if they want to resume
+                resume_msg = await ctx.send(
+                    f"⚠️ Found existing in-progress indexing checkpoint with **{existing_checkpoint['messages_indexed']:,}** messages indexed.\n"
+                    f"React with ✅ to resume or ❌ to start fresh (will mark old checkpoint as paused)."
+                )
+                await resume_msg.add_reaction("✅")
+                await resume_msg.add_reaction("❌")
+
+                def check(reaction, user):
+                    return (
+                        user == ctx.author
+                        and str(reaction.emoji) in ["✅", "❌"]
+                        and reaction.message.id == resume_msg.id
+                    )
+
+                try:
+                    reaction, user = await self.bot.wait_for(
+                        "reaction_add", timeout=30.0, check=check
+                    )
+
+                    if str(reaction.emoji) == "✅":
+                        # Resume from checkpoint
+                        checkpoint_id = existing_checkpoint["checkpoint_id"]
+                        resume_from_message_id = existing_checkpoint["last_message_id"]
+                        resume_count = existing_checkpoint["messages_indexed"]
+                        await resume_msg.edit(
+                            content=f"✅ Resuming from checkpoint at **{resume_count:,}** messages..."
+                        )
+                    else:
+                        # Mark old checkpoint as paused and start fresh
+                        await conn.execute(
+                            """
+                            UPDATE indexing_checkpoints
+                            SET status = 'paused', updated_at = $1
+                            WHERE checkpoint_id = $2
+                            """,
+                            datetime.now(timezone.utc),
+                            existing_checkpoint["checkpoint_id"],
+                        )
+                        await resume_msg.edit(content="🔄 Starting fresh indexing...")
+                except asyncio.TimeoutError:
+                    await resume_msg.edit(
+                        content="⏱️ Timeout - starting fresh indexing..."
+                    )
+                    await conn.execute(
+                        """
+                        UPDATE indexing_checkpoints
+                        SET status = 'paused', updated_at = $1
+                        WHERE checkpoint_id = $2
+                        """,
+                        datetime.now(timezone.utc),
+                        existing_checkpoint["checkpoint_id"],
+                    )
+
+            # Create new checkpoint if not resuming
+            if checkpoint_id is None:
+                checkpoint_id = await conn.fetchval(
+                    """
+                    INSERT INTO indexing_checkpoints (
+                        channel_id, channel_name, guild_id, guild_name,
+                        started_by_user_id, started_by_username,
+                        target_limit, after_datetime, before_datetime,
+                        status
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'in_progress')
+                    RETURNING checkpoint_id
+                    """,
+                    channel.id,
+                    channel.name,
+                    channel.guild.id if channel.guild else None,
+                    channel.guild.name if channel.guild else None,
+                    ctx.author.id,
+                    ctx.author.name,
+                    limit,
+                    after_datetime,
+                    before_datetime,
+                )
+
         progress_msg = await ctx.send(
-            f"Starting to index {limit_msg} from {channel.mention}{time_filter_msg}..."
+            f"Starting to index {limit_msg} from {channel.mention}{time_filter_msg}... (Checkpoint ID: {checkpoint_id})"
         )
 
-        count = 0
+        count = resume_count
         messages = []
         last_update = 0
         update_interval = 100  # Update progress every 100 messages
+        fetch_start = datetime.now(timezone.utc)
+        total_fetch_time = 0
+        total_db_time = 0
+        rate_limited_count = 0
+        last_indexed_message_id = resume_from_message_id
+        last_indexed_timestamp = None
 
         try:
             # Use Discord API's time filtering
@@ -472,42 +575,100 @@ class MessageIndexer(commands.Cog):
                 before=before_datetime,
                 oldest_first=False,
             ):
+                # Skip messages we've already processed (when resuming)
+                if resume_from_message_id and message.id >= resume_from_message_id:
+                    continue
+
                 if message.content.startswith("!"):
                     continue
 
                 messages.append(message)
                 count += 1
+                last_indexed_message_id = message.id
+                last_indexed_timestamp = message.created_at
 
                 # Process in batches
                 if len(messages) >= self.batch_size:
                     # Sort by user_id for consistent lock ordering
                     messages.sort(key=lambda m: m.author.id)
 
+                    # Time database operations
+                    db_start = datetime.now(timezone.utc)
+
+                    # Process messages in the batch
                     async with self.db_pool.acquire() as conn:
+                        # Group messages by user to minimize user inserts
+                        users_seen = set()
                         async with conn.transaction():
+                            # First pass: insert all unique users
                             for msg in messages:
-                                await self.process_message(msg, conn)
+                                if msg.author.id not in users_seen:
+                                    await self.insert_user_if_not_exists(
+                                        msg.author, conn
+                                    )
+                                    users_seen.add(msg.author.id)
+
+                            # Second pass: insert all messages (without user inserts)
+                            for msg in messages:
+                                await self._insert_message_only(msg, conn)
+
+                    db_time = (datetime.now(timezone.utc) - db_start).total_seconds()
+                    total_db_time += db_time
+
+                    # Update checkpoint after each batch
+                    async with self.db_pool.acquire() as conn:
+                        await conn.execute(
+                            """
+                            UPDATE indexing_checkpoints
+                            SET messages_indexed = $1,
+                                last_message_id = $2,
+                                last_message_timestamp = $3,
+                                updated_at = $4,
+                                total_db_time_seconds = $5,
+                                rate_limited_count = $6
+                            WHERE checkpoint_id = $7
+                            """,
+                            count,
+                            last_indexed_message_id,
+                            last_indexed_timestamp,
+                            datetime.now(timezone.utc),
+                            total_db_time,
+                            rate_limited_count,
+                            checkpoint_id,
+                        )
 
                     logger.info(
-                        f"Indexed batch of {len(messages)} messages from {channel.name}"
+                        f"Indexed batch of {len(messages)} messages from {channel.name} (DB time: {db_time:.2f}s)"
                     )
                     messages.clear()
 
                     # Update progress message periodically
                     if count - last_update >= update_interval:
                         try:
+                            elapsed = (
+                                datetime.now(timezone.utc) - fetch_start
+                            ).total_seconds()
+                            rate = count / elapsed if elapsed > 0 else 0
+
                             if limit:
                                 progress_pct = (count / limit) * 100
                                 await progress_msg.edit(
-                                    content=f"📊 Indexing progress: **{count:,}** / **{limit:,}** messages ({progress_pct:.1f}%)"
+                                    content=f"📊 Indexing progress: **{count:,}** / **{limit:,}** messages ({progress_pct:.1f}%) - {rate:.1f} msg/s"
                                 )
                             else:
                                 await progress_msg.edit(
-                                    content=f"📊 Indexing progress: **{count:,}** messages indexed..."
+                                    content=f"📊 Indexing progress: **{count:,}** messages indexed... ({rate:.1f} msg/s)"
                                 )
                             last_update = count
                         except discord.errors.NotFound:
                             # Message was deleted, continue without updates
+                            pass
+                        except discord.errors.HTTPException as e:
+                            if e.status == 429:
+                                rate_limited_count += 1
+                                logger.warning(
+                                    f"Rate limited while updating progress message (count: {rate_limited_count})"
+                                )
                             pass
 
             # Process remaining messages
@@ -515,18 +676,90 @@ class MessageIndexer(commands.Cog):
                 # Sort by user_id for consistent lock ordering
                 messages.sort(key=lambda m: m.author.id)
 
+                db_start = datetime.now(timezone.utc)
                 async with self.db_pool.acquire() as conn:
+                    # Group messages by user to minimize user inserts
+                    users_seen = set()
                     async with conn.transaction():
+                        # First pass: insert all unique users
                         for msg in messages:
-                            await self.process_message(msg, conn)
+                            if msg.author.id not in users_seen:
+                                await self.insert_user_if_not_exists(msg.author, conn)
+                                users_seen.add(msg.author.id)
+
+                        # Second pass: insert all messages (without user inserts)
+                        for msg in messages:
+                            await self._insert_message_only(msg, conn)
+                db_time = (datetime.now(timezone.utc) - db_start).total_seconds()
+                total_db_time += db_time
+
+            # Calculate final stats
+            total_time = (datetime.now(timezone.utc) - fetch_start).total_seconds()
+            avg_rate = count / total_time if total_time > 0 else 0
+
+            logger.info(
+                f"Indexing complete: {count} messages in {total_time:.1f}s "
+                f"(avg {avg_rate:.1f} msg/s, DB time: {total_db_time:.1f}s, "
+                f"rate limited: {rate_limited_count} times)"
+            )
+
+            # Mark checkpoint as completed
+            async with self.db_pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    UPDATE indexing_checkpoints
+                    SET status = 'completed',
+                        messages_indexed = $1,
+                        last_message_id = $2,
+                        last_message_timestamp = $3,
+                        completed_at = $4,
+                        updated_at = $4,
+                        avg_rate_msg_per_sec = $5,
+                        total_db_time_seconds = $6,
+                        rate_limited_count = $7
+                    WHERE checkpoint_id = $8
+                    """,
+                    count,
+                    last_indexed_message_id,
+                    last_indexed_timestamp,
+                    datetime.now(timezone.utc),
+                    avg_rate,
+                    total_db_time,
+                    rate_limited_count,
+                    checkpoint_id,
+                )
 
             await progress_msg.edit(
-                content=f"✅ Successfully indexed **{count:,}** messages from {channel.mention}{time_filter_msg}"
+                content=f"✅ Successfully indexed **{count:,}** messages from {channel.mention}{time_filter_msg} ({avg_rate:.1f} msg/s)"
             )
 
         except Exception as e:
-            logger.error(f"Failed to index history: {e}")
-            await ctx.send(f"❌ Error indexing messages: {e}")
+            logger.error(f"Failed to index history: {e}", exc_info=True)
+
+            # Mark checkpoint as failed
+            async with self.db_pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    UPDATE indexing_checkpoints
+                    SET status = 'failed',
+                        error_message = $1,
+                        updated_at = $2,
+                        messages_indexed = $3,
+                        last_message_id = $4,
+                        last_message_timestamp = $5
+                    WHERE checkpoint_id = $6
+                    """,
+                    str(e),
+                    datetime.now(timezone.utc),
+                    count,
+                    last_indexed_message_id,
+                    last_indexed_timestamp,
+                    checkpoint_id,
+                )
+
+            await ctx.send(
+                f"❌ Error indexing messages: {e}\nCheckpoint ID {checkpoint_id} saved for potential resume."
+            )
 
     @index_history.error
     async def index_history_error(self, ctx: commands.Context, error):
@@ -621,3 +854,169 @@ class MessageIndexer(commands.Cog):
                 color=discord.Color.orange(),
             )
             await ctx.message.reply(embed=embed, delete_after=10)
+
+    @commands.command(name="checkpoints")
+    @commands.has_permissions(administrator=True)
+    async def list_checkpoints(self, ctx: commands.Context, status: str = "all"):
+        """
+        List indexing checkpoints
+
+        Args:
+            status: Filter by status - 'all', 'in_progress', 'completed', 'failed', 'paused'
+
+        Usage:
+            !checkpoints                # List all checkpoints
+            !checkpoints in_progress    # List only in-progress checkpoints
+            !checkpoints failed         # List failed checkpoints
+        """
+        async with self.db_pool.acquire() as conn:
+            if status == "all":
+                checkpoints = await conn.fetch(
+                    """
+                    SELECT checkpoint_id, channel_id, channel_name, status,
+                           messages_indexed, started_by_username, started_at,
+                           completed_at, avg_rate_msg_per_sec, error_message
+                    FROM indexing_checkpoints
+                    ORDER BY started_at DESC
+                    LIMIT 20
+                    """
+                )
+            else:
+                checkpoints = await conn.fetch(
+                    """
+                    SELECT checkpoint_id, channel_id, channel_name, status,
+                           messages_indexed, started_by_username, started_at,
+                           completed_at, avg_rate_msg_per_sec, error_message
+                    FROM indexing_checkpoints
+                    WHERE status = $1
+                    ORDER BY started_at DESC
+                    LIMIT 20
+                    """,
+                    status,
+                )
+
+        if not checkpoints:
+            await ctx.send(
+                f"No checkpoints found{' with status: ' + status if status != 'all' else ''}."
+            )
+            return
+
+        embed = discord.Embed(
+            title=f"📋 Indexing Checkpoints{' - ' + status if status != 'all' else ''}",
+            color=discord.Color.blue(),
+        )
+
+        for cp in checkpoints[:10]:  # Show max 10 in embed
+            status_emoji = {
+                "in_progress": "🔄",
+                "completed": "✅",
+                "failed": "❌",
+                "paused": "⏸️",
+            }.get(cp["status"], "❓")
+
+            duration = ""
+            if cp["completed_at"]:
+                duration = (
+                    f"\nCompleted: {cp['completed_at'].strftime('%Y-%m-%d %H:%M')}"
+                )
+
+            rate_info = ""
+            if cp["avg_rate_msg_per_sec"]:
+                rate_info = f"\nRate: {cp['avg_rate_msg_per_sec']:.1f} msg/s"
+
+            error_info = ""
+            if cp["error_message"]:
+                error_info = f"\nError: {cp['error_message'][:100]}"
+
+            embed.add_field(
+                name=f"{status_emoji} Checkpoint #{cp['checkpoint_id']} - {cp['channel_name']}",
+                value=(
+                    f"Status: **{cp['status']}**\n"
+                    f"Messages: **{cp['messages_indexed']:,}**\n"
+                    f"Started by: {cp['started_by_username']}\n"
+                    f"Started: {cp['started_at'].strftime('%Y-%m-%d %H:%M')}"
+                    f"{duration}{rate_info}{error_info}"
+                ),
+                inline=False,
+            )
+
+        await ctx.send(embed=embed)
+
+    @commands.command(name="pause_checkpoint")
+    @commands.has_permissions(administrator=True)
+    async def pause_checkpoint(self, ctx: commands.Context, checkpoint_id: int):
+        """
+        Pause an in-progress checkpoint
+
+        Usage:
+            !pause_checkpoint 42
+        """
+        async with self.db_pool.acquire() as conn:
+            result = await conn.execute(
+                """
+                UPDATE indexing_checkpoints
+                SET status = 'paused', updated_at = $1
+                WHERE checkpoint_id = $2 AND status = 'in_progress'
+                """,
+                datetime.now(timezone.utc),
+                checkpoint_id,
+            )
+
+        if result == "UPDATE 0":
+            await ctx.send(
+                f"❌ Checkpoint #{checkpoint_id} not found or not in progress."
+            )
+        else:
+            await ctx.send(f"⏸️ Checkpoint #{checkpoint_id} has been paused.")
+
+    @commands.command(name="delete_checkpoint")
+    @commands.has_permissions(administrator=True)
+    async def delete_checkpoint(self, ctx: commands.Context, checkpoint_id: int):
+        """
+        Delete a checkpoint
+
+        Usage:
+            !delete_checkpoint 42
+        """
+        async with self.db_pool.acquire() as conn:
+            result = await conn.execute(
+                """
+                DELETE FROM indexing_checkpoints
+                WHERE checkpoint_id = $1
+                """,
+                checkpoint_id,
+            )
+
+        if result == "DELETE 0":
+            await ctx.send(f"❌ Checkpoint #{checkpoint_id} not found.")
+        else:
+            await ctx.send(f"🗑️ Checkpoint #{checkpoint_id} has been deleted.")
+
+    @commands.command(name="cleanup_checkpoints")
+    @commands.has_permissions(administrator=True)
+    async def cleanup_checkpoints(self, ctx: commands.Context, days: int = 30):
+        """
+        Clean up completed checkpoints older than specified days
+
+        Usage:
+            !cleanup_checkpoints 30    # Delete completed checkpoints older than 30 days
+        """
+        cutoff_date = datetime.now(timezone.utc) - timedelta(days=days)
+
+        async with self.db_pool.acquire() as conn:
+            result = await conn.fetch(
+                """
+                DELETE FROM indexing_checkpoints
+                WHERE status = 'completed' AND completed_at < $1
+                RETURNING checkpoint_id
+                """,
+                cutoff_date,
+            )
+
+        count = len(result)
+        if count == 0:
+            await ctx.send(f"No completed checkpoints older than {days} days found.")
+        else:
+            await ctx.send(
+                f"🗑️ Deleted {count} completed checkpoint(s) older than {days} days."
+            )
