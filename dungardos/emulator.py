@@ -34,8 +34,9 @@ class UserEmulator(commands.Cog):
         if QUIET_MODE:
             return
 
-        if ctx.author.name != "ozzeh":
-            await ctx.message.reply("No u")
+        # Allow users to psychoanalyze themselves, or ozzeh to analyze anyone
+        if ctx.author.name != "ozzeh" and user.id != ctx.author.id:
+            await ctx.message.reply("You can only psychoanalyze yourself!")
             return
 
         if not user:
