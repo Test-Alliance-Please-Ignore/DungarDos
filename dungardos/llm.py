@@ -9,29 +9,74 @@ import tiktoken
 from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
 
-from dungardos.config import ANTHROPIC_API_KEY
+from dungardos.config import (
+    ANTHROPIC_API_KEY,
+    CLOUDFLARE_API_TOKEN,
+    CLOUDFLARE_ACCOUNT_ID,
+)
 
 logger = logging.getLogger(__name__)
 
+# Optionally import Vectorize for RAG functionality
+VECTORIZE_AVAILABLE = bool(CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID)
+if VECTORIZE_AVAILABLE:
+    try:
+        from dungardos.vectorize import VectorizeClient
+
+        logger.info("Vectorize RAG integration available for PersonalityLLM")
+    except ImportError:
+        VECTORIZE_AVAILABLE = False
+        logger.info("Vectorize not available - will use full message history")
+
 
 class PersonalityLLM:
-    def __init__(self, provider: str | None = None):
+    def __init__(self, provider: str | None = None, use_rag: bool = True):
         """
         Initialize the LLM handler
 
         Args:
-            provider: 'openai' or 'anthropic' (defaults to env var LLM_PROVIDER)
+            provider: 'openai', 'anthropic', or 'cloudflare' (defaults to env var LLM_PROVIDER)
+            use_rag: Whether to use RAG (Vectorize) for message retrieval (default: True)
         """
         self.provider = provider or os.getenv("LLM_PROVIDER", "openai")
+        self.use_rag = use_rag and VECTORIZE_AVAILABLE
+
+        # Initialize Vectorize client if RAG is enabled
+        self.vectorize_client = None
+        if self.use_rag:
+            try:
+                self.vectorize_client = VectorizeClient()
+                logger.info("Vectorize RAG enabled for PersonalityLLM")
+            except Exception as e:
+                logger.warning(f"Failed to initialize Vectorize client: {e}")
+                self.use_rag = False
 
         if self.provider == "openai":
             self.client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
             self.model_name = os.getenv("OPENAI_MODEL", "gpt-4-turbo-preview")
             self.tokenizer = tiktoken.encoding_for_model(self.model_name)
+
         elif self.provider == "anthropic":
             self.client = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
             self.model_name = os.getenv("ANTHROPIC_MODEL", "claude-3-5-haiku-20241022")
             # Anthropic doesn't provide a tokenizer, so we'll use cl100k_base as approximation
+            self.tokenizer = tiktoken.get_encoding("cl100k_base")
+
+        elif self.provider == "cloudflare":
+            # Cloudflare AI is OpenAI-compatible, so we use AsyncOpenAI with custom base URL
+            if not CLOUDFLARE_API_TOKEN or not CLOUDFLARE_ACCOUNT_ID:
+                raise ValueError(
+                    "CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID environment variables must be set"
+                )
+            base_url = f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+            self.client = AsyncOpenAI(
+                api_key=CLOUDFLARE_API_TOKEN,
+                base_url=base_url,
+            )
+            self.model_name = os.getenv(
+                "CLOUDFLARE_MODEL", "@cf/meta/llama-3.1-8b-instruct-fast"
+            )
+            # Use cl100k_base as approximation for token counting
             self.tokenizer = tiktoken.get_encoding("cl100k_base")
         else:
             raise ValueError(f"Unknown provider: {self.provider}")
@@ -136,23 +181,47 @@ Remember: You ARE {username}. Don't break character or mention that you're an AI
         messages: list[dict[str, any]],
         prompt: str,
         temperature: float = 0.8,
-    ) -> str:
+        user_id: int | None = None,
+    ) -> tuple[str, bool]:
         """
         Generate a response in the style of the user
 
         Args:
             username: The user's name
-            messages: User's message history
+            messages: User's message history (used if RAG is disabled or unavailable)
             prompt: The question/prompt to respond to
             temperature: LLM temperature (0-1)
+            user_id: Discord user ID (required for RAG)
 
         Returns:
-            Generated response string
+            Tuple of (generated response string, whether RAG was used)
         """
+        # Track whether RAG was actually used
+        used_rag = False
+
+        # Use RAG to get relevant messages if available
+        if self.use_rag and self.vectorize_client and user_id:
+            try:
+                relevant_messages = await self.vectorize_client.query_relevant_messages(
+                    query_text=prompt,
+                    user_id=str(user_id),
+                    top_k=15,  # Get 15 most relevant messages
+                )
+                # Convert to expected format
+                messages = [{"content": msg["content"]} for msg in relevant_messages]
+                used_rag = True
+                logger.info(
+                    f"Using RAG: Retrieved {len(messages)} relevant messages for {username}"
+                )
+            except Exception as e:
+                logger.warning(
+                    f"RAG query failed, falling back to provided messages: {e}"
+                )
+
         system_prompt = self._build_personality_prompt(username, messages)
 
         try:
-            if self.provider == "openai":
+            if self.provider in ("openai", "cloudflare"):
                 response = await self.client.chat.completions.create(
                     model=self.model_name,
                     messages=[
@@ -164,7 +233,7 @@ Remember: You ARE {username}. Don't break character or mention that you're an AI
                     presence_penalty=0.6,
                     frequency_penalty=0.3,
                 )
-                return response.choices[0].message.content
+                return response.choices[0].message.content, used_rag
 
             elif self.provider == "anthropic":
                 response = await self.client.messages.create(
@@ -174,11 +243,11 @@ Remember: You ARE {username}. Don't break character or mention that you're an AI
                     temperature=temperature,
                     max_tokens=500,
                 )
-                return response.content[0].text
+                return response.content[0].text, used_rag
 
         except Exception as e:
             logger.error(f"Error generating response: {e}")
-            return f"*{username} is thinking too hard and broke something*"
+            return f"*{username} is thinking too hard and broke something*", used_rag
 
     async def analyze_personality(
         self, username: str, messages: list[dict[str, any]], stats: dict[str, any]
@@ -248,7 +317,7 @@ Provide a personality analysis with these sections:
 BE SPECIFIC. Use direct observations from their messages. Each user should sound different."""
 
         try:
-            if self.provider == "openai":
+            if self.provider in ("openai", "cloudflare"):
                 response = await self.client.chat.completions.create(
                     model=self.model_name,
                     messages=[

@@ -25,7 +25,7 @@ class UserEmulator(commands.Cog):
     def __init__(self, bot: commands.Bot, db_pool: DatabasePool):
         self.bot = bot
         self.db_pool = db_pool
-        self.llm: PersonalityLLM = PersonalityLLM("anthropic")
+        self.llm: PersonalityLLM = PersonalityLLM()
 
     @commands.command(name="psychoanalyze")
     async def psychoanalyze(
@@ -185,8 +185,8 @@ class UserEmulator(commands.Cog):
             # Shuffle the combined list
             random.shuffle(messages)
 
-            response = await self.llm.generate_response(
-                username=user.name, messages=messages, prompt=question
+            response, _ = await self.llm.generate_response(
+                username=user.name, messages=messages, prompt=question, user_id=user.id
             )
 
             embed = discord.Embed(
@@ -301,11 +301,12 @@ IMPORTANT:
 
 Generate only the message itself, no quotes, no meta-commentary, no explanations."""
 
-            response = await self.llm.generate_response(
+            response, used_rag = await self.llm.generate_response(
                 username=user.display_name,
                 messages=messages,
                 prompt=prompt,
                 temperature=0.9,
+                user_id=user.id,
             )
 
             # Send as a simulated message
@@ -319,7 +320,13 @@ Generate only the message itself, no quotes, no meta-commentary, no explanations
                 icon_url=user.display_avatar.url,
             )
 
-            embed.set_footer(text="🤖 AI-generated simulation")
+            # Update footer to show if RAG was used
+            footer_text = "🤖 AI-generated simulation"
+            if used_rag:
+                footer_text += " • 🔍 RAG enabled"
+            else:
+                footer_text += " • 📚 Database sampling"
+            embed.set_footer(text=footer_text)
 
             await ctx.send(embed=embed)
 
@@ -450,7 +457,7 @@ Now give YOUR opinion about: "{topic}" """
                     topic, stance_instruction, has_context=False
                 )
 
-                response = await self.llm.generate_response(
+                response, _ = await self.llm.generate_response(
                     username="Server Bot",
                     messages=[],
                     prompt=prompt,
@@ -509,7 +516,7 @@ Now give YOUR opinion about: "{topic}" """
 
             full_prompt = f"{prompt}\n\nContext messages:\n{message_context}"
 
-            response = await self.llm.generate_response(
+            response, _ = await self.llm.generate_response(
                 username="Server Bot",
                 messages=sampled,
                 prompt=full_prompt,

@@ -3,12 +3,35 @@ name = "dungardos"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.13"
 dependencies = [
     "anthropic>=0.69.0",
     "asyncpg>=0.30.0",
+    "cloudflare>=3.0.0",
     "discord>=2.3.2",
+    "dotenv>=0.9.9",
     "numpy>=2.3.3",
     "openai>=2.3.0",
+    "sentence-transformers>=3.0.0",
     "tiktoken>=0.12.0",
+    "torch>=2.0.0",
 ]
+
+[project.scripts]
+# Utility scripts for testing and maintenance
+test-cloudflare-auth = "scripts.test_cloudflare_auth:main"
+test-vectorize-insert = "scripts.test_vectorize_insert:main"
+test-vectorize-filter = "scripts.test_vectorize_filter:main"
+test-vectorize-performance = "scripts.test_vectorize_performance:main"
+recreate-vectorize-index = "scripts.recreate_vectorize_index:main"
+
+[tool.uv]
+package = true
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["dungardos*", "scripts*"]
+exclude = ["sql*"]
