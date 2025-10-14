@@ -59,13 +59,15 @@ Environment configuration in `dungardos/config.py`:
 
 ## Common Development Commands
 
+**IMPORTANT**: This project uses `uv` as the package manager and task runner. ALL Python commands must be run through `uv run`, NOT directly with `python`. Never use `python` or `python3` directly.
+
 ### Running the Bot
 ```bash
-# Activate virtual environment (using uv)
-source .venv/bin/activate
+# Run the main bot (using uv)
+uv run python main.py
 
-# Run the main bot
-python main.py
+# Or any Python script
+uv run python scripts/some_script.py
 ```
 
 ### Database Operations

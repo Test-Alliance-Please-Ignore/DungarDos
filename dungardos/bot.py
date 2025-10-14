@@ -9,6 +9,7 @@ from discord.ext import commands
 from dungardos.database import DatabasePool
 from dungardos.indexer import MessageIndexer
 from dungardos.emulator import UserEmulator
+from dungardos.manic_minute import ManicMinute
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,7 @@ class DiscordIndexerBot(commands.Bot):
         """Set up the bot"""
         await self.add_cog(MessageIndexer(self, self.db_pool))
         await self.add_cog(UserEmulator(self, self.db_pool))
+        await self.add_cog(ManicMinute(self, self.db_pool))
         logger.info("Bot setup complete")
 
     async def on_ready(self):

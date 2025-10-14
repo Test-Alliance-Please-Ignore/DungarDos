@@ -15,6 +15,7 @@ dependencies = [
     "sentence-transformers>=3.0.0",
     "tiktoken>=0.12.0",
     "torch>=2.0.0",
+    "vadersentiment>=3.3.2",
 ]
 
 [project.scripts]

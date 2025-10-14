@@ -478,7 +478,7 @@ class MessageIndexer(commands.Cog):
     #     pass
 
     @commands.command(name="index_history")
-    @commands.has_permissions(administrator=True)
+    @commands.has_role("admin")
     async def index_history(
         self,
         ctx: commands.Context,
@@ -860,7 +860,7 @@ class MessageIndexer(commands.Cog):
             await ctx.message.reply(embed=embed, delete_after=10)
 
     @commands.command(name="index_server")
-    @commands.has_permissions(administrator=True)
+    @commands.has_role("admin")
     @commands.cooldown(
         1, 600, commands.BucketType.guild
     )  # 1 use per 10 minutes per server
@@ -935,7 +935,7 @@ class MessageIndexer(commands.Cog):
             await ctx.message.reply(embed=embed, delete_after=10)
 
     @commands.command(name="checkpoints")
-    @commands.has_permissions(administrator=True)
+    @commands.has_role("admin")
     async def list_checkpoints(self, ctx: commands.Context, status: str = "all"):
         """
         List indexing checkpoints
@@ -1022,7 +1022,7 @@ class MessageIndexer(commands.Cog):
         await ctx.send(embed=embed)
 
     @commands.command(name="pause_checkpoint")
-    @commands.has_permissions(administrator=True)
+    @commands.has_role("admin")
     async def pause_checkpoint(self, ctx: commands.Context, checkpoint_id: int):
         """
         Pause an in-progress checkpoint
@@ -1049,7 +1049,7 @@ class MessageIndexer(commands.Cog):
             await ctx.send(f"⏸️ Checkpoint #{checkpoint_id} has been paused.")
 
     @commands.command(name="delete_checkpoint")
-    @commands.has_permissions(administrator=True)
+    @commands.has_role("admin")
     async def delete_checkpoint(self, ctx: commands.Context, checkpoint_id: int):
         """
         Delete a checkpoint
@@ -1072,7 +1072,7 @@ class MessageIndexer(commands.Cog):
             await ctx.send(f"🗑️ Checkpoint #{checkpoint_id} has been deleted.")
 
     @commands.command(name="cleanup_checkpoints")
-    @commands.has_permissions(administrator=True)
+    @commands.has_role("admin")
     async def cleanup_checkpoints(self, ctx: commands.Context, days: int = 30):
         """
         Clean up completed checkpoints older than specified days
@@ -1101,7 +1101,7 @@ class MessageIndexer(commands.Cog):
             )
 
     @commands.command(name="index_to_vectorize")
-    @commands.has_permissions(administrator=True)
+    @commands.has_role("admin")
     async def index_to_vectorize(
         self,
         ctx: commands.Context,
@@ -1281,7 +1281,7 @@ class MessageIndexer(commands.Cog):
             )
 
     @commands.command(name="vectorize_info")
-    @commands.has_permissions(administrator=True)
+    @commands.has_role("admin")
     async def vectorize_info(self, ctx: commands.Context, user: discord.Member):
         """
         Show Vectorize index configuration for a specific user.
@@ -1344,7 +1344,7 @@ class MessageIndexer(commands.Cog):
             await ctx.send(f"❌ Error getting index info: {e}")
 
     @commands.command(name="debug_vectorize")
-    @commands.has_permissions(administrator=True)
+    @commands.has_role("admin")
     async def debug_vectorize(
         self,
         ctx: commands.Context,
@@ -1420,7 +1420,7 @@ class MessageIndexer(commands.Cog):
             await ctx.send(f"❌ Error during debug: {e}")
 
     @commands.command(name="clear_vectorize_cache")
-    @commands.has_permissions(administrator=True)
+    @commands.has_role("admin")
     async def clear_vectorize_cache(self, ctx: commands.Context):
         """
         Clear the in-memory cache of which user indexes exist.
