@@ -1,0 +1,66 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:16-alpine
+    container_name: dungardos-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: dungardos
+      POSTGRES_USER: dungardos
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/001-init.sql:/docker-entrypoint-initdb.d/001-init.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dungardos"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Dungardos Discord Bot
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: dungardos-bot
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # PostgreSQL connection string for docker-compose environment
+      POSTGRES_URI: postgresql://dungardos:${POSTGRES_PASSWORD:-changeme}@postgres:5432/dungardos
+
+      # Discord Bot Token
+      BOT_TOKEN: ${BOT_TOKEN}
+
+      # LLM API Keys
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+
+      # Cloudflare AI Configuration (optional)
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+      CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID:-}
+
+      # Embedding Configuration
+      USE_LOCAL_EMBEDDINGS: ${USE_LOCAL_EMBEDDINGS:-true}
+
+      # Server vectorize indexing
+      ENABLE_SERVER_VECTORIZE: ${ENABLE_SERVER_VECTORIZE:-true}
+
+      # Bot Behavior
+      QUIET_MODE: ${QUIET_MODE:-false}
+      TOKENIZERS_PARALLELISM: false
+    volumes:
+      # Mount code for development (comment out for production)
+      - .:/app
+    # Uncomment to override command for debugging
+    # command: ["uv", "run", "python", "main.py"]
+
+volumes:
+  postgres_data:
+    driver: local

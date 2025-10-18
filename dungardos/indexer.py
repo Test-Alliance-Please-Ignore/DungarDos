@@ -16,6 +16,7 @@ from dungardos.config import (
     CLOUDFLARE_API_TOKEN,
     CLOUDFLARE_ACCOUNT_ID,
     USE_LOCAL_EMBEDDINGS,
+    ENABLE_SERVER_VECTORIZE,
 )
 from dungardos.database import DatabasePool
 
@@ -330,13 +331,19 @@ class MessageIndexer(commands.Cog):
         """
         Asynchronously index messages to Vectorize (non-blocking)
         This runs in the background and doesn't block database operations
+
+        Indexes to BOTH:
+        - Per-user indexes (for personality modeling)
+        - Per-server indexes (for opinion/manic minute features)
         """
         if not self.vectorize_client:
             return
 
         try:
             # Convert Discord messages to format expected by Vectorize
-            vectorize_messages = []
+            user_index_messages = []
+            server_index_messages = []
+
             for msg in messages:
                 # Skip bot messages and commands
                 if msg.author.bot or msg.content.startswith("!"):
@@ -346,7 +353,12 @@ class MessageIndexer(commands.Cog):
                 if not msg.content or len(msg.content.strip()) < 3:
                     continue
 
-                vectorize_messages.append(
+                # Skip messages without guild (DMs)
+                if not msg.guild:
+                    continue
+
+                # Format for per-user index
+                user_index_messages.append(
                     {
                         "id": msg.id,
                         "user_id": msg.author.id,
@@ -355,10 +367,43 @@ class MessageIndexer(commands.Cog):
                     }
                 )
 
-            if vectorize_messages:
-                # Index to Vectorize (this is async and non-blocking)
-                await self.vectorize_client.insert_messages(vectorize_messages)
-                logger.debug(f"Indexed {len(vectorize_messages)} messages to Vectorize")
+                # Format for per-server index (includes guild_id and username)
+                server_index_messages.append(
+                    {
+                        "id": msg.id,
+                        "user_id": msg.author.id,
+                        "guild_id": msg.guild.id,
+                        "username": msg.author.name,
+                        "content": msg.content,
+                        "created_at": msg.created_at,
+                    }
+                )
+
+            # Index to both per-user and per-server indexes in parallel
+            if user_index_messages or server_index_messages:
+                tasks = []
+
+                # Always index to per-user indexes
+                if user_index_messages:
+                    tasks.append(self.vectorize_client.insert_messages(user_index_messages))
+
+                # Conditionally index to per-server indexes based on config
+                if server_index_messages and ENABLE_SERVER_VECTORIZE:
+                    tasks.append(self.vectorize_client.insert_messages_to_server_index(server_index_messages))
+
+                # Run both indexing operations in parallel
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+                if ENABLE_SERVER_VECTORIZE:
+                    logger.debug(
+                        f"Indexed {len(user_index_messages)} messages to per-user indexes "
+                        f"and {len(server_index_messages)} messages to per-server indexes"
+                    )
+                else:
+                    logger.debug(
+                        f"Indexed {len(user_index_messages)} messages to per-user indexes "
+                        f"(server indexing disabled)"
+                    )
 
         except Exception as e:
             # Don't let Vectorize errors break message indexing
@@ -1438,3 +1483,167 @@ class MessageIndexer(commands.Cog):
         cache_size = len(self.vectorize_client._index_exists_cache)
         self.vectorize_client.clear_cache()
         await ctx.send(f"✅ Cleared Vectorize index cache ({cache_size} entries removed)")
+
+    @commands.command(name="index_server_to_vectorize")
+    @commands.has_role("admin")
+    async def index_server_to_vectorize(
+        self,
+        ctx: commands.Context,
+        limit: int = 10000,
+        guild_id: int | None = None,
+    ):
+        """
+        Batch-index historical messages from PostgreSQL to per-server Vectorize indexes.
+        This backfills the server-wide index used for opinion and manic minute features.
+
+        Args:
+            limit: Maximum number of messages to index (default: 10000)
+            guild_id: Optional Discord guild/server ID (defaults to current server)
+
+        Examples:
+            !index_server_to_vectorize 10000        # Index last 10k messages from current server
+            !index_server_to_vectorize -1           # Index ALL messages from current server
+            !index_server_to_vectorize 50000 123    # Index 50k messages from specific server
+        """
+        if not self.vectorize_client:
+            await ctx.send(
+                "❌ Vectorize integration is not enabled. Please set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID environment variables."
+            )
+            return
+
+        # Default to current server
+        if guild_id is None:
+            if not ctx.guild:
+                await ctx.send("❌ This command must be run in a server channel or specify a guild_id.")
+                return
+            guild_id = ctx.guild.id
+
+        # Handle -1 as unlimited
+        if limit == -1:
+            limit = None
+
+        # Build query
+        query = """
+            SELECT message_id, user_id, username, guild_id, content, created_at
+            FROM discord_messages
+            WHERE deleted_at IS NULL
+                AND is_bot = FALSE
+                AND LENGTH(content) >= 3
+                AND NOT content LIKE '!%'
+                AND guild_id = $1
+            ORDER BY created_at DESC
+        """
+        params = [guild_id]
+
+        if limit:
+            query += f" LIMIT ${len(params) + 1}"
+            params.append(limit)
+
+        embedding_method = "local embeddings" if USE_LOCAL_EMBEDDINGS else "Cloudflare AI API"
+        start_msg = await ctx.send(
+            f"🔄 Starting per-server Vectorize indexing of {'all' if not limit else f'up to {limit:,}'} messages "
+            f"from server ID {guild_id} using **{embedding_method}**..."
+        )
+
+        try:
+            # Fetch messages from PostgreSQL
+            fetch_start = datetime.now(timezone.utc)
+            async with self.db_pool.acquire() as conn:
+                rows = await conn.fetch(query, *params)
+
+            fetch_time = (datetime.now(timezone.utc) - fetch_start).total_seconds()
+            total_messages = len(rows)
+
+            if total_messages == 0:
+                await start_msg.edit(
+                    content=f"ℹ️ No messages found for server ID {guild_id}."
+                )
+                return
+
+            # Format messages for server index (includes guild_id)
+            server_messages = []
+            for row in rows:
+                server_messages.append({
+                    "id": row["message_id"],
+                    "user_id": row["user_id"],
+                    "guild_id": row["guild_id"],
+                    "username": row["username"],
+                    "content": row["content"],
+                    "created_at": row["created_at"],
+                })
+
+            await start_msg.edit(
+                content=f"📊 Fetched {total_messages:,} messages from server ID {guild_id} in {fetch_time:.1f}s.\n"
+                        f"🔄 Starting server-wide Vectorize indexing..."
+            )
+
+            # Process in batches
+            batch_size = 500
+            indexed_count = 0
+            failed_count = 0
+            index_start = datetime.now(timezone.utc)
+
+            for i in range(0, total_messages, batch_size):
+                batch = server_messages[i : i + batch_size]
+                batch_start = datetime.now(timezone.utc)
+
+                try:
+                    mutation_ids = await self.vectorize_client.insert_messages_to_server_index(batch)
+                    batch_time = (datetime.now(timezone.utc) - batch_start).total_seconds()
+                    indexed_count += len(batch)
+
+                    # Update progress
+                    elapsed = (datetime.now(timezone.utc) - index_start).total_seconds()
+                    rate = indexed_count / elapsed if elapsed > 0 else 0
+                    progress_pct = (indexed_count / total_messages) * 100
+
+                    # Calculate ETA
+                    if rate > 0:
+                        remaining_messages = total_messages - indexed_count
+                        eta_seconds = remaining_messages / rate
+                        eta_minutes = int(eta_seconds // 60)
+                        eta_secs = int(eta_seconds % 60)
+                        eta_str = f"{eta_minutes}m {eta_secs}s" if eta_minutes > 0 else f"{eta_secs}s"
+                    else:
+                        eta_str = "calculating..."
+
+                    try:
+                        await start_msg.edit(
+                            content=f"🔄 **{indexed_count:,}** / **{total_messages:,}** ({progress_pct:.1f}%)\n"
+                            f"⚡ Rate: **{rate:.1f} msg/s** | "
+                            f"⏱️ Batch: **{batch_time:.2f}s** ({len(batch)} msgs) | "
+                            f"🕒 ETA: **{eta_str}**"
+                        )
+                    except discord.errors.HTTPException:
+                        pass  # Ignore rate limits on progress updates
+
+                except Exception as e:
+                    logger.error(f"Failed to index batch to server index: {e}")
+                    failed_count += len(batch)
+
+            total_time = (datetime.now(timezone.utc) - index_start).total_seconds()
+            avg_rate = indexed_count / total_time if total_time > 0 else 0
+
+            # Final status
+            status_emoji = "✅" if failed_count == 0 else "⚠️"
+            embedding_method = "local" if USE_LOCAL_EMBEDDINGS else "API"
+            await start_msg.edit(
+                content=f"{status_emoji} Server-wide Vectorize indexing complete ({embedding_method} embeddings)!\n"
+                f"**Server ID:** {guild_id}\n"
+                f"**Indexed:** {indexed_count:,} messages\n"
+                f"**Failed:** {failed_count:,} messages\n"
+                f"**Time:** {total_time:.1f}s ({avg_rate:.1f} msg/s)"
+            )
+
+        except Exception as e:
+            logger.error(f"Failed to index messages to server Vectorize: {e}", exc_info=True)
+            await ctx.send(f"❌ Error during server Vectorize indexing: {e}")
+
+    @index_server_to_vectorize.error
+    async def index_server_to_vectorize_error(self, ctx: commands.Context, error):
+        """Handle errors for index_server_to_vectorize command"""
+        if isinstance(error, commands.CommandOnCooldown):
+            seconds = int(error.retry_after)
+            await ctx.send(
+                f"⏱️ Cooldown active. Please wait **{seconds}s** before running this command again."
+            )

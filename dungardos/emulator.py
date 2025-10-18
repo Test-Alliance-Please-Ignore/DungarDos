@@ -12,6 +12,7 @@ import asyncpg
 import discord
 from discord.ext import commands, tasks
 from discord.ext.commands.bot import Bot
+from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
 from dungardos.config import ALLOWED_CHANNELS, QUIET_MODE
 from dungardos.database import DatabasePool
@@ -27,6 +28,183 @@ class UserEmulator(commands.Cog):
         self.bot = bot
         self.db_pool = db_pool
         self.llm: PersonalityLLM = PersonalityLLM()
+
+        # Initialize VADER for sentiment analysis
+        self.vader = SentimentIntensityAnalyzer()
+        logger.info("VADER sentiment analyzer initialized for negative mention detection")
+
+        # Try to get Vectorize client for server-wide semantic search
+        self.vectorize_client = None
+        try:
+            from dungardos.config import CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID
+            if CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID:
+                from dungardos.vectorize import VectorizeClient
+                self.vectorize_client = VectorizeClient()
+                logger.info("Vectorize client initialized for UserEmulator (server-wide search)")
+        except Exception as e:
+            logger.warning(f"Vectorize not available for UserEmulator: {e}")
+
+        # Dismissive responses for negative mentions
+        self.dismissive_responses = [
+            "no u",
+            "cope",
+            "skill issue",
+            "cry about it",
+            "L take",
+            "didn't ask",
+            "ok and?",
+            "ratio",
+            "🤡",
+            "touch grass",
+            "mad cuz bad",
+            "keep coping",
+        ]
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        """
+        Listen for negative mentions of the bot and respond dismissively
+        """
+        # Skip if quiet mode
+        if QUIET_MODE:
+            return
+
+        # Skip messages from bots (including ourselves)
+        if message.author.bot:
+            return
+
+        # Skip messages without a guild (DMs)
+        if not message.guild:
+            return
+
+        # Skip messages not in allowed channels
+        if isinstance(message.channel, discord.TextChannel):
+            if message.channel.name not in ALLOWED_CHANNELS:
+                return
+
+        # Check if message mentions the bot or contains trigger words
+        bot_mentioned = self.bot.user in message.mentions
+        content_lower = message.content.lower()
+        contains_trigger = "dungar" in content_lower or "dungarmatic" in content_lower
+
+        if not (bot_mentioned or contains_trigger):
+            return
+
+        logger.info(f"Bot mention detected in message from {message.author.name}: '{message.content[:100]}'")
+
+        # Use LLM to check if the message is negative about the bot
+        try:
+            is_negative = await self._check_if_negative_about_bot(message.content)
+            logger.info(f"Sentiment check result: is_negative={is_negative}")
+
+            if is_negative:
+                # Random chance of responding (10-25%)
+                response_chance = random.uniform(0.10, 0.25)
+                roll = random.random()
+                if roll > response_chance:
+                    logger.info(f"Detected negative mention but skipped response (rolled {roll:.3f} > {response_chance:.3f})")
+                    return
+
+                logger.info(f"Negative mention detected, responding (rolled {roll:.3f} <= {response_chance:.3f})")
+
+                # 70% chance of canned response, 30% chance of LLM-generated
+                if random.random() < 0.7:
+                    response = random.choice(self.dismissive_responses)
+                else:
+                    # Generate a dismissive response with LLM
+                    response = await self._generate_dismissive_response(message.content)
+
+                await message.reply(response)
+                logger.info(f"Responded dismissively to negative mention by {message.author.name}")
+
+        except Exception as e:
+            logger.error(f"Error handling negative mention: {e}", exc_info=True)
+
+    async def _check_if_negative_about_bot(self, content: str) -> bool:
+        """
+        Use VADER to determine if a message is negative about the bot
+
+        Args:
+            content: The message content
+
+        Returns:
+            True if the message is negative about the bot
+        """
+        try:
+            # Get VADER sentiment scores
+            scores = self.vader.polarity_scores(content)
+
+            # VADER returns: neg, neu, pos, compound
+            # compound: -1 (very negative) to +1 (very positive)
+            compound = scores['compound']
+            neg_score = scores['neg']
+
+            # Consider it negative if compound score is negative
+            # Using a threshold of -0.2 to catch mildly negative mentions
+            is_negative = compound < -0.2
+
+            logger.debug(
+                f"VADER sentiment: compound={compound:.3f}, neg={neg_score:.3f}, "
+                f"pos={scores['pos']:.3f}, neu={scores['neu']:.3f} -> is_negative={is_negative}"
+            )
+
+            return is_negative
+
+        except Exception as e:
+            logger.error(f"Error checking sentiment: {e}", exc_info=True)
+            # Default to False on error to avoid spamming
+            return False
+
+    async def _generate_dismissive_response(self, content: str) -> str:
+        """
+        Generate a dismissive response using LLM
+
+        Args:
+            content: The message to respond to
+
+        Returns:
+            A dismissive response
+        """
+        prompt = f"""Someone said something negative about you: "{content}"
+
+Generate a SHORT (3-6 words MAX), dismissive, snarky comeback. Be sarcastic and dismissive but not overly aggressive.
+
+Examples of the tone:
+- "no u"
+- "cope harder"
+- "skill issue tbh"
+- "didn't ask + ratio"
+- "L + cope"
+
+Generate ONLY the comeback (no quotes, no explanation):"""
+
+        try:
+            if self.llm.provider in ("openai", "cloudflare"):
+                response = await self.llm.client.chat.completions.create(
+                    model=self.llm.model_name,
+                    messages=[
+                        {"role": "system", "content": "You are a snarky Discord bot."},
+                        {"role": "user", "content": prompt}
+                    ],
+                    temperature=0.9,
+                    max_tokens=20
+                )
+                return response.choices[0].message.content.strip()
+
+            elif self.llm.provider == "anthropic":
+                response = await self.llm.client.messages.create(
+                    model=self.llm.model_name,
+                    system="You are a snarky Discord bot.",
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.9,
+                    max_tokens=20
+                )
+                return response.content[0].text.strip()
+
+        except Exception as e:
+            logger.error(f"Error generating dismissive response: {e}", exc_info=True)
+            # Fall back to canned response
+            return random.choice(self.dismissive_responses)
 
     @commands.command(name="psychoanalyze")
     async def psychoanalyze(
@@ -54,11 +232,11 @@ class UserEmulator(commands.Cog):
         stats = await self.db_pool.analyze_user_message_statistics(user_id=user.id)
 
         analysis = await self.llm.analyze_personality(
-            username=user.name, messages=messages, stats=stats
+            username=user.display_name, messages=messages, stats=stats
         )
 
         embed = discord.Embed(
-            title=f"🧠 Personality Analysis: {user.name}",
+            title=f"🧠 Personality Analysis: {user.display_name}",
             color=user.color if hasattr(user, "color") else discord.Color.green(),
         )
 
@@ -415,28 +593,49 @@ Now give YOUR opinion about: "{topic}" """
                 await ctx.message.reply(embed=embed)
                 return
 
-            # Search for messages containing the topic (case insensitive)
-            # Using PostgreSQL full-text search
-            async with self.db_pool.acquire() as conn:
-                search_results = await conn.fetch(
-                    """
-                    SELECT content, username, user_display_name, created_at
-                    FROM discord_messages
-                    WHERE deleted_at IS NULL
-                      AND content IS NOT NULL
-                      AND content != ''
-                      AND to_tsvector('english', content) @@ plainto_tsquery('english', $1)
-                    ORDER BY created_at DESC
-                    LIMIT 200
-                    """,
-                    topic,
-                )
+            # Try server-wide semantic search first (if available)
+            all_messages = []
+            used_semantic_search = False
 
-            # Convert to list of dicts
-            all_messages = [dict(row) for row in search_results]
+            if self.vectorize_client and ctx.guild:
+                try:
+                    logger.info(f"Trying server semantic search for topic: {topic}")
+                    results = await self.vectorize_client.query_server_messages(
+                        query_text=topic,
+                        guild_id=ctx.guild.id,
+                        top_k=50
+                    )
+                    if results:
+                        # Convert to expected format
+                        all_messages = [{"content": r["content"], "username": r["username"]} for r in results]
+                        used_semantic_search = True
+                        logger.info(f"Server semantic search returned {len(all_messages)} messages")
+                except Exception as e:
+                    logger.warning(f"Server semantic search failed, falling back to PostgreSQL: {e}")
+
+            # Fall back to PostgreSQL full-text search if semantic search unavailable or failed
+            if not all_messages:
+                async with self.db_pool.acquire() as conn:
+                    search_results = await conn.fetch(
+                        """
+                        SELECT content, username, user_display_name, created_at
+                        FROM discord_messages
+                        WHERE deleted_at IS NULL
+                          AND content IS NOT NULL
+                          AND content != ''
+                          AND to_tsvector('english', content) @@ plainto_tsquery('english', $1)
+                        ORDER BY created_at DESC
+                        LIMIT 200
+                        """,
+                        topic,
+                    )
+
+                # Convert to list of dicts
+                all_messages = [dict(row) for row in search_results]
+                logger.info(f"PostgreSQL search returned {len(all_messages)} messages")
 
             # If not enough data, generate opinion with random sentiment anyway
-            if len(search_results) < 5:
+            if len(all_messages) < 5:
                 # Pick a random strong stance since we have no data
                 stance_roll = random.random()
                 if stance_roll < 0.25:
@@ -525,6 +724,11 @@ Now give YOUR opinion about: "{topic}" """
                 description=response,
                 color=discord.Color.blue(),
             )
+            # Add footer to indicate search method
+            if used_semantic_search:
+                embed.set_footer(text="🔍 Semantic search")
+            else:
+                embed.set_footer(text="📚 Database search")
             await ctx.send(embed=embed)
 
         except Exception as e:

@@ -58,6 +58,7 @@ class VectorizeClient:
         )
         self.account_id = CLOUDFLARE_ACCOUNT_ID
         self.index_prefix = "discord-messages"
+        self.server_index_prefix = "discord-messages-server"
         self.embedding_model = "@cf/baai/bge-base-en-v1.5"  # 768 dimensions
         self.embedding_dimensions = 768
 
@@ -82,6 +83,10 @@ class VectorizeClient:
         """Get the index name for a specific user"""
         return f"{self.index_prefix}-{user_id}"
 
+    def _get_server_index_name(self, guild_id: str | int) -> str:
+        """Get the index name for a specific server/guild"""
+        return f"{self.server_index_prefix}-{guild_id}"
+
     def _mark_index_exists(self, user_id: str | int) -> None:
         """Mark that a user's index exists in the cache"""
         index_name = self._get_user_index_name(user_id)
@@ -91,6 +96,17 @@ class VectorizeClient:
     def _check_index_cached(self, user_id: str | int) -> bool:
         """Check if we know this user's index exists from cache"""
         index_name = self._get_user_index_name(user_id)
+        return index_name in self._index_exists_cache
+
+    def _mark_server_index_exists(self, guild_id: str | int) -> None:
+        """Mark that a server's index exists in the cache"""
+        index_name = self._get_server_index_name(guild_id)
+        self._index_exists_cache.add(index_name)
+        logger.debug(f"Cached server index existence for {index_name}")
+
+    def _check_server_index_cached(self, guild_id: str | int) -> bool:
+        """Check if we know this server's index exists from cache"""
+        index_name = self._get_server_index_name(guild_id)
         return index_name in self._index_exists_cache
 
     def clear_cache(self) -> None:
@@ -115,10 +131,10 @@ class VectorizeClient:
 
             if result.get("success") and result.get("result"):
                 indexes = result["result"]
-                # Filter for our discord-messages indexes and add to cache
+                # Filter for our discord-messages and discord-messages-server indexes
                 for index in indexes:
                     index_name = index.get("name", "")
-                    if index_name.startswith(self.index_prefix):
+                    if index_name.startswith(self.index_prefix) or index_name.startswith(self.server_index_prefix):
                         self._index_exists_cache.add(index_name)
 
                 logger.info(f"Warmed Vectorize cache with {len(self._index_exists_cache)} indexes")
@@ -191,6 +207,70 @@ class VectorizeClient:
                 raise
         except Exception as e:
             logger.error(f"Failed to create Vectorize index: {e}")
+            raise
+
+    async def create_server_index_if_not_exists(self, guild_id: str | int) -> None:
+        """
+        Create a per-server Vectorize index if it doesn't already exist.
+        Uses in-memory cache to avoid redundant API calls.
+
+        Args:
+            guild_id: Discord guild/server ID for the index
+        """
+        # Check cache first - skip API call if we know it exists
+        if self._check_server_index_cached(guild_id):
+            logger.debug(f"Server index for guild {guild_id} exists (cached)")
+            return
+
+        index_name = self._get_server_index_name(guild_id)
+
+        try:
+            # Check if index exists using v2 API
+            url = f"https://api.cloudflare.com/client/v4/accounts/{self.account_id}/vectorize/v2/indexes/{index_name}"
+            headers = {
+                "Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"
+            }
+
+            resp = await self.http_client.get(url, headers=headers)
+
+            if resp.status_code == 200:
+                logger.debug(f"Vectorize server index '{index_name}' already exists")
+                self._mark_server_index_exists(guild_id)  # Cache it
+                return
+
+            # Index doesn't exist, create it
+            logger.info(f"Creating Vectorize server index '{index_name}' for guild {guild_id}...")
+
+            create_url = f"https://api.cloudflare.com/client/v4/accounts/{self.account_id}/vectorize/v2/indexes"
+            headers["Content-Type"] = "application/json"
+
+            payload = {
+                "name": index_name,
+                "config": {
+                    "dimensions": self.embedding_dimensions,
+                    "metric": "cosine"
+                }
+            }
+
+            resp = await self.http_client.post(create_url, headers=headers, json=payload)
+            resp.raise_for_status()
+            result = resp.json()
+
+            if result.get("success"):
+                logger.info(f"Successfully created Vectorize server index '{index_name}'")
+                self._mark_server_index_exists(guild_id)  # Cache it
+            else:
+                raise Exception(f"Failed to create server index: {result}")
+
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                # Try to create the index
+                pass  # Already handled above
+            else:
+                logger.error(f"Failed to create Vectorize server index: {e}")
+                raise
+        except Exception as e:
+            logger.error(f"Failed to create Vectorize server index: {e}")
             raise
 
     async def generate_embeddings_batch(self, texts: list[str]) -> list[list[float]]:
@@ -521,6 +601,208 @@ class VectorizeClient:
         except Exception as e:
             logger.error(f"Failed to delete user index: {e}")
             return False
+
+    async def insert_messages_to_server_index(self, messages: list[dict[str, Any]]) -> dict[str, str | None]:
+        """
+        Insert message embeddings into per-server Vectorize indexes.
+        Messages are grouped by guild_id and inserted to the appropriate server index.
+
+        Args:
+            messages: List of message dicts with keys:
+                - id: Unique message ID
+                - user_id: Discord user ID (for metadata)
+                - guild_id: Discord guild/server ID (determines which index)
+                - content: Message text
+                - username: Username (for metadata)
+                - created_at: Message timestamp
+
+        Returns:
+            Dict mapping guild_id to mutation_id (or None if failed)
+        """
+        if not messages:
+            return {}
+
+        # Group messages by guild_id
+        messages_by_guild = {}
+        for msg in messages:
+            guild_id = str(msg["guild_id"])
+            if guild_id not in messages_by_guild:
+                messages_by_guild[guild_id] = []
+            messages_by_guild[guild_id].append(msg)
+
+        results = {}
+
+        # Process each server's messages separately
+        for guild_id, guild_messages in messages_by_guild.items():
+            embeddings = []
+            ndjson_lines = []
+            ndjson_body = ""
+
+            try:
+                # Create index for this server if needed
+                await self.create_server_index_if_not_exists(guild_id)
+
+                index_name = self._get_server_index_name(guild_id)
+
+                # Generate embeddings in BATCH
+                texts = [msg["content"] for msg in guild_messages]
+                embedding_vectors = await self.generate_embeddings_batch(texts)
+
+                # Build embedding objects with metadata
+                for msg, embedding in zip(guild_messages, embedding_vectors):
+                    # Skip failed embeddings (None)
+                    if embedding is None:
+                        logger.warning(f"Skipping message {msg.get('id')} - embedding failed")
+                        continue
+
+                    embeddings.append(
+                        {
+                            "id": str(msg["id"]),
+                            "values": embedding,
+                            "metadata": {
+                                "content": msg["content"][:500],  # Truncate to avoid metadata size limits
+                                "user_id": str(msg["user_id"]),
+                                "username": msg.get("username", "unknown"),
+                                "message_id": str(msg["id"]),
+                                "created_at": (
+                                    msg["created_at"].isoformat()
+                                    if hasattr(msg["created_at"], "isoformat")
+                                    else str(msg["created_at"])
+                                ),
+                            },
+                        }
+                    )
+
+                if not embeddings:
+                    logger.warning(f"No embeddings generated for guild {guild_id}, skipping")
+                    results[guild_id] = None
+                    continue
+
+                # Convert embeddings to NDJSON format
+                for embedding in embeddings:
+                    try:
+                        if not embedding.get('id') or not embedding.get('values'):
+                            continue
+
+                        line = json.dumps(embedding, separators=(',', ':'), ensure_ascii=True)
+                        if '\n' not in line and '\r' not in line:
+                            ndjson_lines.append(line)
+                    except Exception as e:
+                        logger.warning(f"Failed to serialize embedding {embedding.get('id')}: {e}")
+                        continue
+
+                if not ndjson_lines:
+                    logger.warning(f"No valid NDJSON lines for guild {guild_id}, skipping")
+                    results[guild_id] = None
+                    continue
+
+                # Insert to server's index
+                ndjson_body = "\n".join(ndjson_lines)
+                url = f"https://api.cloudflare.com/client/v4/accounts/{self.account_id}/vectorize/v2/indexes/{index_name}/insert"
+                headers = {
+                    "Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"
+                }
+
+                files = {
+                    "vectors": ("vectors.ndjson", BytesIO(ndjson_body.encode('utf-8')), "application/x-ndjson")
+                }
+
+                resp = await self.http_client.post(url, headers=headers, files=files)
+                resp.raise_for_status()
+                result = resp.json()
+
+                mutation_id = result.get("result", {}).get("mutationId") if result.get("success") else None
+                results[guild_id] = mutation_id
+
+                logger.info(f"Inserted {len(ndjson_lines)} message embeddings to server index for guild {guild_id}")
+
+            except Exception as e:
+                logger.error(f"Failed to insert messages for guild {guild_id}: {e}")
+                results[guild_id] = None
+            finally:
+                # Explicitly free memory after each guild
+                del embeddings, ndjson_lines, ndjson_body, guild_messages
+                gc.collect(generation=0)
+
+        return results
+
+    async def query_server_messages(
+        self,
+        query_text: str,
+        guild_id: str | int,
+        top_k: int = 50,
+    ) -> list[dict[str, Any]]:
+        """
+        Query server's Vectorize index to find semantically relevant messages.
+        Searches across all users in the specified server.
+
+        Args:
+            query_text: The query text (e.g., topic or question)
+            guild_id: Discord guild/server ID (determines which index to query)
+            top_k: Number of relevant messages to retrieve (default: 50)
+
+        Returns:
+            List of relevant message dicts with content, score, user_id, username, and metadata
+        """
+        try:
+            index_name = self._get_server_index_name(guild_id)
+
+            # Generate embedding for the query
+            query_embedding = await self.generate_embedding(query_text)
+
+            # Query the server's index
+            url = f"https://api.cloudflare.com/client/v4/accounts/{self.account_id}/vectorize/v2/indexes/{index_name}/query"
+            headers = {
+                "Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}",
+                "Content-Type": "application/json"
+            }
+
+            payload = {
+                "vector": query_embedding,
+                "topK": min(top_k, 100),  # Vectorize max is 100
+                "returnMetadata": "all"
+            }
+
+            resp = await self.http_client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            result = resp.json()
+
+            # Extract results
+            results = []
+            if result.get("success") and result.get("result", {}).get("matches"):
+                for match in result["result"]["matches"]:
+                    metadata = match.get("metadata", {})
+                    results.append(
+                        {
+                            "id": match["id"],
+                            "content": metadata.get("content", ""),
+                            "score": match["score"],
+                            "user_id": metadata.get("user_id"),
+                            "username": metadata.get("username", "unknown"),
+                            "created_at": metadata.get("created_at"),
+                        }
+                    )
+
+            logger.info(
+                f"Retrieved {len(results)} relevant messages from server index for guild {guild_id} "
+                f"(query: '{query_text[:50]}...')"
+            )
+
+            # Successful query means index exists - cache it
+            self._mark_server_index_exists(guild_id)
+
+            return results
+
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                logger.warning(f"Server index not found for guild {guild_id} - no messages indexed yet")
+                return []
+            else:
+                logger.error(f"Failed to query server Vectorize: {e}", exc_info=True)
+                return []
+        except Exception as e:
+            logger.error(f"Failed to query server Vectorize: {e}", exc_info=True)
+            return []
 
     async def close(self):
         """Close the Vectorize client connections and cleanup resources"""

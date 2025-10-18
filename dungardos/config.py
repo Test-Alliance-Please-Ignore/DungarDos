@@ -21,6 +21,10 @@ CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
 # Embedding settings
 USE_LOCAL_EMBEDDINGS = os.getenv("USE_LOCAL_EMBEDDINGS", "true").lower() == "true"
 
+# Server-wide vectorize indexing (for opinion/manic minute features)
+# Set to false to disable per-server indexing (will only do per-user indexing)
+ENABLE_SERVER_VECTORIZE = os.getenv("ENABLE_SERVER_VECTORIZE", "true").lower() == "true"
+
 # Static configuration (can be overridden with environment variables)
 ALLOWED_CHANNELS = ("general", "sudoers")
 QUIET_MODE = os.getenv("QUIET_MODE", "false").lower() == "true"

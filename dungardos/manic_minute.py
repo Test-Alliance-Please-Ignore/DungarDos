@@ -32,8 +32,19 @@ class ManicMinute(commands.Cog):
         self.word_analyzer = WordAnalyzer(db_pool)
         self.llm = PersonalityLLM()
 
+        # Try to get Vectorize client for server-wide semantic search
+        self.vectorize_client = None
+        try:
+            from dungardos.config import CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID
+            if CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID:
+                from dungardos.vectorize import VectorizeClient
+                self.vectorize_client = VectorizeClient()
+                logger.info("Vectorize client initialized for ManicMinute (server-wide search)")
+        except Exception as e:
+            logger.warning(f"Vectorize not available for ManicMinute: {e}")
+
         # Cooldown settings (in hours)
-        self.channel_cooldown_hours = 1  # 1 hour per channel
+        self.channel_cooldown_hours = 12  # 12 hours per channel (max 2x per day)
         self.word_cooldown_hours = 24  # 24 hours per word
 
         # Corpus refresh parameters (used by !manic_refresh and daily task)
@@ -117,6 +128,11 @@ class ManicMinute(commands.Cog):
                 logger.debug(f"Word '{word}' is on cooldown, skipping")
                 continue
 
+            # Roll for random chance (25% probability)
+            if random.random() > 0.25:
+                logger.debug(f"Random check failed for '{word}', skipping (rolled > 0.25)")
+                continue
+
             # ALL CHECKS PASSED - TRIGGER MANIC MINUTE!
             logger.info(
                 f"🔥 MANIC MINUTE TRIGGERED by {message.author.name} "
@@ -139,14 +155,18 @@ class ManicMinute(commands.Cog):
     async def _is_channel_on_cooldown(self, channel_id: int) -> bool:
         """Check if a channel is on cooldown"""
         try:
+            # Add fuzziness: ±1 hour (11-13 hours for 12 hour cooldown)
+            fuzzy_cooldown = self.channel_cooldown_hours + random.uniform(-1.0, 1.0)
+
             async with self.db_pool.acquire() as conn:
                 result = await conn.fetchval(
                     """
                     SELECT is_channel_on_cooldown($1, $2)
                     """,
                     channel_id,
-                    self.channel_cooldown_hours
+                    fuzzy_cooldown
                 )
+                logger.debug(f"Channel cooldown check: fuzzy_hours={fuzzy_cooldown:.2f}, on_cooldown={result}")
                 return result
         except Exception as e:
             logger.error(f"Error checking channel cooldown: {e}")
@@ -254,7 +274,7 @@ class ManicMinute(commands.Cog):
 
                     # Generate opinion
                     logger.info(f"Generating opinion {i}/{len(topics)}: {topic[:50]}...")
-                    response = await self._generate_opinion_rant(trigger_word, topic)
+                    response = await self._generate_opinion_rant(trigger_word, topic, channel.guild.id)
 
                     if not response:
                         logger.warning(f"Failed to generate opinion for topic: {topic}")
@@ -378,23 +398,25 @@ class ManicMinute(commands.Cog):
         # Randomly decide how many topics (5-10)
         num_topics = random.randint(5, 10)
 
-        prompt = f"""Generate {num_topics} controversial, thought-provoking, or absurd questions/topics related to the word "{trigger_word}".
+        prompt = f"""Generate {num_topics} controversial, bold declarative statements or hot takes related to the word "{trigger_word}".
 
-These topics will be used to generate unhinged hot takes and opinions for a Discord bot personality.
+These statements will be used as jumping-off points for unhinged rants and opinions for a Discord bot personality.
 
 Requirements:
+- Make them DECLARATIVE STATEMENTS, not questions (e.g., "X is fundamentally broken" not "What's wrong with X?")
 - Make them opinionated and likely to generate strong reactions
-- Mix serious and absurd topics
+- Mix serious and absurd takes
 - Keep them concise (one sentence each)
 - Make them specific and concrete, not vague
 - Range from mildly spicy to completely unhinged
+- Each statement should invite expansion, elaboration, or defense
 
-Format your response as a numbered list, one topic per line:
-1. [topic]
-2. [topic]
+Format your response as a numbered list, one statement per line:
+1. [statement]
+2. [statement]
 ...
 
-Generate exactly {num_topics} topics."""
+Generate exactly {num_topics} statements."""
 
         try:
             if self.llm.provider in ("openai", "cloudflare"):
@@ -435,11 +457,11 @@ Generate exactly {num_topics} topics."""
 
             # Ensure we have at least some topics
             if not topics:
-                # Fallback topics
+                # Fallback topics (statements, not questions)
                 topics = [
-                    f"What's the most overrated thing about {trigger_word}?",
-                    f"Why does everyone have the wrong opinion about {trigger_word}?",
-                    f"The problem with {trigger_word} that nobody talks about",
+                    f"{trigger_word} is fundamentally overrated and everyone knows it",
+                    f"Everyone has the wrong opinion about {trigger_word}",
+                    f"{trigger_word} has problems that nobody wants to talk about",
                 ]
 
             logger.debug(f"Generated {len(topics)} topics: {topics}")
@@ -447,14 +469,14 @@ Generate exactly {num_topics} topics."""
 
         except Exception as e:
             logger.error(f"Error generating topics: {e}", exc_info=True)
-            # Return fallback topics
+            # Return fallback topics (statements, not questions)
             return [
-                f"What's wrong with {trigger_word}",
-                f"Why {trigger_word} is overrated",
-                f"The truth about {trigger_word}",
+                f"{trigger_word} is fundamentally broken",
+                f"{trigger_word} is completely overrated",
+                f"The truth about {trigger_word} is being suppressed",
             ]
 
-    async def _generate_opinion_rant(self, trigger_word: str, topic: str) -> str:
+    async def _generate_opinion_rant(self, trigger_word: str, topic: str, guild_id: int) -> str:
         """
         Generate an opinion/rant for a specific topic
 
@@ -463,28 +485,47 @@ Generate exactly {num_topics} topics."""
         Args:
             trigger_word: The trigger word (for context)
             topic: The specific topic to rant about
+            guild_id: Discord guild/server ID for semantic search
 
         Returns:
             Opinion text
         """
         try:
-            # Search for messages containing the trigger word for context
-            async with self.db_pool.acquire() as conn:
-                search_results = await conn.fetch(
-                    """
-                    SELECT content, username, created_at
-                    FROM discord_messages
-                    WHERE deleted_at IS NULL
-                        AND content IS NOT NULL
-                        AND content != ''
-                        AND to_tsvector('english', content) @@ plainto_tsquery('english', $1)
-                    ORDER BY created_at DESC
-                    LIMIT 50
-                    """,
-                    trigger_word
-                )
+            # Try server-wide semantic search first (if available)
+            messages = []
+            if self.vectorize_client:
+                try:
+                    logger.info(f"Trying server semantic search for trigger word: {trigger_word}")
+                    results = await self.vectorize_client.query_server_messages(
+                        query_text=trigger_word,
+                        guild_id=guild_id,
+                        top_k=50
+                    )
+                    if results:
+                        messages = [{"content": r["content"], "username": r["username"]} for r in results]
+                        logger.info(f"Server semantic search returned {len(messages)} messages for manic minute")
+                except Exception as e:
+                    logger.warning(f"Server semantic search failed for manic minute, falling back to PostgreSQL: {e}")
 
-            messages = [dict(row) for row in search_results]
+            # Fall back to PostgreSQL full-text search if semantic search unavailable or failed
+            if not messages:
+                async with self.db_pool.acquire() as conn:
+                    search_results = await conn.fetch(
+                        """
+                        SELECT content, username, created_at
+                        FROM discord_messages
+                        WHERE deleted_at IS NULL
+                            AND content IS NOT NULL
+                            AND content != ''
+                            AND to_tsvector('english', content) @@ plainto_tsquery('english', $1)
+                        ORDER BY created_at DESC
+                        LIMIT 50
+                        """,
+                        trigger_word
+                    )
+
+                messages = [dict(row) for row in search_results]
+                logger.info(f"PostgreSQL search returned {len(messages)} messages for manic minute")
 
             # Pick a random extreme stance
             stance_roll = random.random()
@@ -501,34 +542,36 @@ Generate exactly {num_topics} topics."""
             has_context = len(messages) > 5
 
             if has_context:
-                prompt_text = f"""Based on the context from these Discord messages, generate YOUR OWN definitive opinion about: "{topic}"
+                prompt_text = f"""Based on the context from these Discord messages, react to and expand on this statement: "{topic}"
 
 STANCE: {stance_instruction}
 
 IMPORTANT:
-- Respond with 1-2 SENTENCES MAXIMUM stating your opinion
+- Respond with 1-2 SENTENCES MAXIMUM
+- Expand on, defend, or rant about the statement above
 - Match the overall sentiment and tone reflected in the messages about "{trigger_word}"
 - Be confident and take a clear stance following the stance instruction above
-- Do NOT say "opinions are divided" or "people think" - this is YOUR opinion
+- Do NOT say "opinions are divided" or "people think" - this is YOUR take
 - Do NOT write essays or long explanations - keep it snappy
-- Make it conversational and natural, like you're giving your take in a Discord chat
+- Make it conversational and natural, like you're ranting in a Discord chat
 - You're in a MANIC state - be unhinged, intense, and over-the-top
 
-Now give YOUR opinion about: "{topic}" """
+Now react to: "{topic}" """
             else:
-                prompt_text = f"""Generate YOUR OWN definitive opinion about: "{topic}"
+                prompt_text = f"""React to and expand on this statement: "{topic}"
 
 STANCE: {stance_instruction}
 
 IMPORTANT:
-- Respond with 1-2 SENTENCES MAXIMUM stating your opinion
+- Respond with 1-2 SENTENCES MAXIMUM
+- Expand on, defend, or rant about the statement above
 - Be confident and take a clear stance following the stance instruction above
-- Do NOT say "opinions are divided" or "people think" - this is YOUR opinion
+- Do NOT say "opinions are divided" or "people think" - this is YOUR take
 - Do NOT write essays or long explanations - keep it snappy
-- Make it conversational and natural, like you're giving your take in a Discord chat
+- Make it conversational and natural, like you're ranting in a Discord chat
 - You're in a MANIC state - be unhinged, intense, and over-the-top
 
-Now give YOUR opinion about: "{topic}" """
+Now react to: "{topic}" """
 
             # Sample messages for context
             if has_context:
