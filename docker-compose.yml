@@ -1,26 +1,6 @@
 version: '3.8'
 
 services:
-  # PostgreSQL Database
-  postgres:
-    image: postgres:16-alpine
-    container_name: dungardos-postgres
-    restart: unless-stopped
-    environment:
-      POSTGRES_DB: dungardos
-      POSTGRES_USER: dungardos
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-      - ./sql/001-init.sql:/docker-entrypoint-initdb.d/001-init.sql:ro
-    ports:
-      - "5432:5432"
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U dungardos"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
   # Dungardos Discord Bot
   bot:
     build:
@@ -28,12 +8,9 @@ services:
       dockerfile: Dockerfile
     container_name: dungardos-bot
     restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
     environment:
-      # PostgreSQL connection string for docker-compose environment
-      POSTGRES_URI: postgresql://dungardos:${POSTGRES_PASSWORD:-changeme}@postgres:5432/dungardos
+      # PostgreSQL connection string (Neon serverless database)
+      POSTGRES_URI: ${POSTGRES_URI}
 
       # Discord Bot Token
       BOT_TOKEN: ${BOT_TOKEN}
@@ -60,7 +37,3 @@ services:
       - .:/app
     # Uncomment to override command for debugging
     # command: ["uv", "run", "python", "main.py"]
-
-volumes:
-  postgres_data:
-    driver: local
