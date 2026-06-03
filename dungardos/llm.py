@@ -249,7 +249,7 @@ Remember: You ARE {username}. Don't break character or mention that you're an AI
             return f"*{username} is thinking too hard and broke something*", used_rag
 
     async def analyze_personality(
-        self, username: str, messages: list[dict[str, any]], stats: dict[str, any]
+        self, username: str, messages: list[dict[str, any]], stats: dict[str, any] | None = None
     ) -> dict[str, str]:
         """
         Analyze a user's personality based on their messages
@@ -257,7 +257,7 @@ Remember: You ARE {username}. Don't break character or mention that you're an AI
         Args:
             username: The user's name
             messages: User's message history
-            stats: User statistics from analyze_user_message_statistics function
+            stats: Optional user statistics from analyze_user_message_statistics function
 
         Returns:
             Dictionary with personality analysis
@@ -265,33 +265,38 @@ Remember: You ARE {username}. Don't break character or mention that you're an AI
         # Prepare message samples
         message_sample = "\n".join([f"- {m['content'][:150]}" for m in messages[:50]])
 
-        # Prepare top words
-        top_words = ", ".join([w["word"] for w in stats["top_words"][:10]])
+        # Build stats section if available
+        stats_section = ""
+        if stats:
+            # Prepare top words
+            top_words = ", ".join([w["word"] for w in stats["top_words"][:10]])
 
-        # Calculate time span
-        time_span = "Unknown"
-        if stats["first_message_time"] and stats["last_message_time"]:
-            delta = stats["last_message_time"] - stats["first_message_time"]
-            days = delta.days
-            if days > 365:
-                time_span = f"{days // 365} years"
-            elif days > 30:
-                time_span = f"{days // 30} months"
-            else:
-                time_span = f"{days} days"
+            # Calculate time span
+            time_span = "Unknown"
+            if stats["first_message_time"] and stats["last_message_time"]:
+                delta = stats["last_message_time"] - stats["first_message_time"]
+                days = delta.days
+                if days > 365:
+                    time_span = f"{days // 365} years"
+                elif days > 30:
+                    time_span = f"{days // 30} months"
+                else:
+                    time_span = f"{days} days"
 
-        analysis_prompt = f"""Analyze the personality of Discord user "{username}" from an EVE Online gaming community based on their actual messages.
-
-CONTEXT: This is an EVE Online Discord server, so gaming references are normal. Focus on what makes THIS USER unique.
-
-## Message Statistics:
+            stats_section = f"""## Message Statistics:
 - Total messages: {stats['message_count']}
 - Average message length: {stats['avg_message_length']:.0f} characters
 - Active period: {time_span}
 - Messages with attachments: {stats['messages_with_attachments']} ({stats['messages_with_attachments']/stats['message_count']*100:.1f}%)
 - Most used words: {top_words}
 
-## Sample Messages (analyze these carefully):
+"""
+
+        analysis_prompt = f"""Analyze the personality of Discord user "{username}" from an EVE Online gaming community based on their actual messages.
+
+CONTEXT: This is an EVE Online Discord server, so gaming references are normal. Focus on what makes THIS USER unique.
+
+{stats_section}## Sample Messages (analyze these carefully):
 {message_sample}
 
 Provide a personality analysis with these sections:

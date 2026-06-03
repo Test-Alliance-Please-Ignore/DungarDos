@@ -17,6 +17,7 @@ from dungardos.config import (
     CLOUDFLARE_ACCOUNT_ID,
     USE_LOCAL_EMBEDDINGS,
     ENABLE_SERVER_VECTORIZE,
+    WRITE_TO_POSTGRES,
 )
 from dungardos.database import DatabasePool
 
@@ -424,15 +425,18 @@ class MessageIndexer(commands.Cog):
         # Sort messages by user_id to ensure consistent lock ordering and reduce deadlocks
         messages_to_process.sort(key=lambda m: m.author.id)
 
-        logger.info(f"Flushing {len(messages_to_process)} messages to database")
+        logger.info(f"Flushing {len(messages_to_process)} messages")
 
         try:
-            async with self.db_pool.acquire() as conn:
-                async with conn.transaction():
-                    for message in messages_to_process:
-                        await self.process_message(message, conn)
-
-            logger.info(f"Successfully flushed {len(messages_to_process)} messages")
+            # Write to PostgreSQL only if enabled
+            if WRITE_TO_POSTGRES:
+                async with self.db_pool.acquire() as conn:
+                    async with conn.transaction():
+                        for message in messages_to_process:
+                            await self.process_message(message, conn)
+                logger.info(f"Successfully flushed {len(messages_to_process)} messages to PostgreSQL")
+            else:
+                logger.info(f"Skipping PostgreSQL write (WRITE_TO_POSTGRES=False)")
 
             # Index to Vectorize asynchronously (don't block on this)
             if self.vectorize_client:
@@ -442,9 +446,10 @@ class MessageIndexer(commands.Cog):
 
         except Exception as e:
             logger.error(f"Failed to flush message buffer: {e}")
-            # Re-add messages to buffer for retry
-            async with self.buffer_lock:
-                self.message_buffer.extend(messages_to_process)
+            # Re-add messages to buffer for retry (only if PostgreSQL writes are enabled)
+            if WRITE_TO_POSTGRES:
+                async with self.buffer_lock:
+                    self.message_buffer.extend(messages_to_process)
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
@@ -934,10 +939,16 @@ class MessageIndexer(commands.Cog):
                         # Sort by user_id for consistent lock ordering
                         messages.sort(key=lambda m: m.author.id)
 
-                        async with self.db_pool.acquire() as conn:
-                            async with conn.transaction():
-                                for msg in messages:
-                                    await self.process_message(msg, conn)
+                        if WRITE_TO_POSTGRES:
+                            async with self.db_pool.acquire() as conn:
+                                async with conn.transaction():
+                                    for msg in messages:
+                                        await self.process_message(msg, conn)
+
+                        # Index to Vectorize
+                        if self.vectorize_client:
+                            await self._index_messages_to_vectorize(messages)
+
                         messages.clear()
 
                 # Process remaining messages
@@ -945,10 +956,15 @@ class MessageIndexer(commands.Cog):
                     # Sort by user_id for consistent lock ordering
                     messages.sort(key=lambda m: m.author.id)
 
-                    async with self.db_pool.acquire() as conn:
-                        async with conn.transaction():
-                            for msg in messages:
-                                await self.process_message(msg, conn)
+                    if WRITE_TO_POSTGRES:
+                        async with self.db_pool.acquire() as conn:
+                            async with conn.transaction():
+                                for msg in messages:
+                                    await self.process_message(msg, conn)
+
+                    # Index to Vectorize
+                    if self.vectorize_client:
+                        await self._index_messages_to_vectorize(messages)
 
                 total_count += count
                 logger.info(f"Indexed {count} messages from #{channel.name}")

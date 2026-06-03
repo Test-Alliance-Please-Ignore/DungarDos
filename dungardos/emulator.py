@@ -222,57 +222,41 @@ Generate ONLY the comeback (no quotes, no explanation):"""
             await ctx.message.reply("What user?")
             return
 
-        # Use stratified sampling to get messages spread across user's entire history
-        messages = await self.db_pool.get_messages_by_username(
-            user.name,
-            limit=message_count,
-            include_deleted=False,
-            stratified_sample=True,
-        )
-        stats = await self.db_pool.analyze_user_message_statistics(user_id=user.id)
+        # Get messages from Vectorize using a general query for diverse sampling
+        # Using the user's name as a broad query to get representative messages
+        messages = []
+        if self.vectorize_client:
+            vectorize_results = await self.vectorize_client.query_relevant_messages(
+                query_text=f"general conversation messages from {user.display_name}",
+                user_id=str(user.id),
+                top_k=message_count,
+            )
+            # Convert Vectorize results to message format expected by LLM
+            messages = [{"content": msg["content"]} for msg in vectorize_results]
+        else:
+            # Fallback to PostgreSQL if Vectorize unavailable
+            messages = await self.db_pool.get_messages_by_username(
+                user.name,
+                limit=message_count,
+                include_deleted=False,
+                stratified_sample=True,
+            )
 
+        if not messages or len(messages) < 10:
+            await ctx.message.reply(
+                f"Not enough messages found for {user.display_name}. "
+                f"Need at least 10 messages for analysis (found {len(messages)})."
+            )
+            return
+
+        # Analyze personality without statistics (user doesn't need detailed stats)
         analysis = await self.llm.analyze_personality(
-            username=user.display_name, messages=messages, stats=stats
+            username=user.display_name, messages=messages, stats=None
         )
 
         embed = discord.Embed(
             title=f"🧠 Personality Analysis: {user.display_name}",
             color=user.color if hasattr(user, "color") else discord.Color.green(),
-        )
-
-        # Calculate time span
-        time_span = "Unknown"
-        if stats["first_message_time"] and stats["last_message_time"]:
-            delta = stats["last_message_time"] - stats["first_message_time"]
-            days = delta.days
-            if days > 365:
-                time_span = f"{days // 365} years"
-            elif days > 30:
-                time_span = f"{days // 30} months"
-            else:
-                time_span = f"{days} days"
-
-        # Calculate percentages safely
-        if stats["message_count"] > 0:
-            attachment_pct = (
-                stats["messages_with_attachments"] / stats["message_count"] * 100
-            )
-            reaction_pct = (
-                stats["messages_with_reactions"] / stats["message_count"] * 100
-            )
-        else:
-            attachment_pct = 0.0
-            reaction_pct = 0.0
-
-        embed.add_field(
-            name="📊 Message Statistics",
-            value=f"**Total Messages:** {stats['message_count']:,}\n"
-            f"**Avg Length:** {stats['avg_message_length']:.0f} chars\n"
-            f"**Total Characters:** {stats['total_characters']:,}\n"
-            f"**Active Period:** {time_span}\n"
-            f"**With Attachments:** {stats['messages_with_attachments']} ({attachment_pct:.1f}%)\n"
-            f"**With Reactions:** {stats['messages_with_reactions']} ({reaction_pct:.1f}%)",
-            inline=False,
         )
 
         for field_name, field_value in analysis.items():

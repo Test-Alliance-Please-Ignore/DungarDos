@@ -25,6 +25,10 @@ USE_LOCAL_EMBEDDINGS = os.getenv("USE_LOCAL_EMBEDDINGS", "true").lower() == "tru
 # Set to false to disable per-server indexing (will only do per-user indexing)
 ENABLE_SERVER_VECTORIZE = os.getenv("ENABLE_SERVER_VECTORIZE", "true").lower() == "true"
 
+# PostgreSQL message storage
+# Set to false to use Vectorize-only storage (PostgreSQL becomes read-only archive)
+WRITE_TO_POSTGRES = os.getenv("WRITE_TO_POSTGRES", "true").lower() == "true"
+
 # Static configuration (can be overridden with environment variables)
 ALLOWED_CHANNELS = ("general", "sudoers")
 QUIET_MODE = os.getenv("QUIET_MODE", "false").lower() == "true"

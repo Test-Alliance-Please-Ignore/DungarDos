@@ -423,7 +423,7 @@ class VectorizeClient:
                             "id": str(msg["id"]),
                             "values": embedding,
                             "metadata": {
-                                "content": msg["content"][:500],  # Truncate to avoid metadata size limits
+                                "content": msg["content"],  # Store full content for personality modeling
                                 "created_at": (
                                     msg["created_at"].isoformat()
                                     if hasattr(msg["created_at"], "isoformat")
@@ -660,7 +660,7 @@ class VectorizeClient:
                             "id": str(msg["id"]),
                             "values": embedding,
                             "metadata": {
-                                "content": msg["content"][:500],  # Truncate to avoid metadata size limits
+                                "content": msg["content"],  # Store full content for personality modeling
                                 "user_id": str(msg["user_id"]),
                                 "username": msg.get("username", "unknown"),
                                 "message_id": str(msg["id"]),
